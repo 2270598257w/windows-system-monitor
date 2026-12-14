@@ -1,15 +1,14 @@
 # Windows 系统监控面板
 
-### ⬇️ [**点这里下载 Windows 成品（sysmon-panel.exe，3 MB，免安装，双击就能用）**](https://github.com/2270598257w/windows-system-monitor/releases/download/v0.1.0/sysmon-panel.exe)
+### ⬇️ [**点这里下载 Windows 成品（sysmon-panel.exe，3 MB，免安装，双击就能用）**](https://ghfast.top/https://github.com/2270598257w/windows-system-monitor/releases/download/v0.1.0/sysmon-panel.exe)
 
-**[下载命令行版 sysmon.exe](https://github.com/2270598257w/windows-system-monitor/releases/download/v0.1.0/sysmon.exe)** ｜ **[全部版本 / Release 页面](https://github.com/2270598257w/windows-system-monitor/releases)**
+国内直连可下（镜像加速，内容和官方 Release 完全一致）；网络好时也可用 [官方原链](https://github.com/2270598257w/windows-system-monitor/releases/download/v0.1.0/sysmon-panel.exe)。
+
+**[命令行版 sysmon.exe](https://ghfast.top/https://github.com/2270598257w/windows-system-monitor/releases/download/v0.1.0/sysmon.exe)** ｜ **[完整源码 zip](https://ghfast.top/https://github.com/2270598257w/windows-system-monitor/archive/refs/heads/main.zip)** ｜ **[Release 说明](https://github.com/2270598257w/windows-system-monitor/releases)**
 
 不用装 .NET、不用装 VC 运行库、不用装 Python，exe 拷到任何 Windows 10/11 上双击即可运行。
 
-> **国内打不开上面那个链接？** github.com 直连经常被判超时，用镜像：
-> **[镜像下载 sysmon-panel.exe](https://ghfast.top/https://github.com/2270598257w/windows-system-monitor/releases/download/v0.1.0/sysmon-panel.exe)** ｜ **[镜像下载 sysmon.exe](https://ghfast.top/https://github.com/2270598257w/windows-system-monitor/releases/download/v0.1.0/sysmon.exe)** ｜ **[镜像浏览仓库文件](https://gh-proxy.com/https://github.com/2270598257w/windows-system-monitor)**
->
-> 镜像只是转发 GitHub 上的同一份文件，内容和官方 Release 完全一致。
+> 说明：镜像只负责把**文件**加速拉下来；GitHub 的网页界面本身没法被镜像，浏览仓库页面仍然需要能连上 github.com。
 
 ![Windows 系统监控面板界面](docs/img/panel.png)
 
