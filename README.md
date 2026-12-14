@@ -6,6 +6,11 @@
 
 不用装 .NET、不用装 VC 运行库、不用装 Python，exe 拷到任何 Windows 10/11 上双击即可运行。
 
+> **国内打不开上面那个链接？** github.com 直连经常被判超时，用镜像：
+> **[镜像下载 sysmon-panel.exe](https://ghfast.top/https://github.com/2270598257w/windows-system-monitor/releases/download/v0.1.0/sysmon-panel.exe)** ｜ **[镜像下载 sysmon.exe](https://ghfast.top/https://github.com/2270598257w/windows-system-monitor/releases/download/v0.1.0/sysmon.exe)** ｜ **[镜像浏览仓库文件](https://gh-proxy.com/https://github.com/2270598257w/windows-system-monitor)**
+>
+> 镜像只是转发 GitHub 上的同一份文件，内容和官方 Release 完全一致。
+
 ![Windows 系统监控面板界面](docs/img/panel.png)
 
 ---
