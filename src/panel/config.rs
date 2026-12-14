@@ -1,0 +1,172 @@
+//! 面板配置：可持久化，鼠标滚轮 / 托盘菜单 / 命令行都可调整。
+
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Side {
+    Left,
+    Right,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PanelConfig {
+    /// 面板放在桌面哪一侧（默认右侧，即不放图标的一侧）
+    pub side: Side,
+    /// 面板宽度占桌面宽度的比例
+    pub width_fraction: f32,
+    /// 整体不透明度（0.1 ~ 1.0）
+    pub opacity: f32,
+    /// 面板底色（黑）的不透明度，会再乘以 opacity
+    pub background_alpha: f32,
+    /// 基准字号（pt，按参考宽度 384px 标定，会随面板宽度自适应）
+    pub font_size: f32,
+    /// 字体颜色，0xRRGGBB
+    pub font_color: u32,
+    /// 能量条（进度条 / 波形 / 电池条）颜色，0xRRGGBB
+    pub bar_color: u32,
+    /// 采集间隔（毫秒）
+    pub interval_ms: u32,
+    /// 音量能量条的可见宽度（像素），平时
+    pub vol_strip_width: i32,
+    /// 鼠标移到音量条上时的可见宽度（像素）
+    pub vol_hover_width: i32,
+    /// 鼠标移到音量条上后的可点击宽度（像素）
+    pub vol_hit_width: i32,
+    /// 屏幕底部电池条的厚度（像素）
+    pub battery_thickness: i32,
+    /// 电池条是否靠右对齐（任务栏“显示桌面”按钮一侧）
+    pub battery_anchor_right: bool,
+    /// 是否显示托盘图标
+    pub show_tray: bool,
+    /// 内容超出面板高度时是否自动缩小字号
+    pub auto_fit: bool,
+    /// 面板是否可见
+    pub visible: bool,
+    /// 可选：用户显式指定的 LibreHardwareMonitor.exe 路径。
+    pub lhm_path: Option<String>,
+}
+
+impl Default for PanelConfig {
+    fn default() -> Self {
+        Self {
+            side: Side::Right,
+            width_fraction: 0.2,
+            opacity: 0.85,
+            background_alpha: 0.22,
+            font_size: 11.0,
+            font_color: 0x4D_A3_FF,
+            bar_color: 0x39_FF_7A,
+            interval_ms: 300,
+            vol_strip_width: 1,
+            vol_hover_width: 3,
+            vol_hit_width: 14,
+            battery_thickness: 2,
+            battery_anchor_right: true,
+            show_tray: true,
+            auto_fit: true,
+            visible: true,
+            lhm_path: None,
+        }
+    }
+}
+
+impl PanelConfig {
+    /// 配置放在 ProgramData：普通用户、管理员和 SYSTEM 进程共用同一份。
+    pub fn path() -> PathBuf {
+        let base = std::env::var("PROGRAMDATA").unwrap_or_else(|_| r"C:\ProgramData".to_string());
+        PathBuf::from(base)
+            .join("sysmon-panel")
+            .join("config.json")
+    }
+
+    /// 旧版本放在 `%APPDATA%\sysmon-panel\config.json`，第一次运行时迁移过来。
+    fn legacy_path() -> PathBuf {
+        let base = std::env::var("APPDATA").unwrap_or_else(|_| ".".to_string());
+        PathBuf::from(base)
+            .join("sysmon-panel")
+            .join("config.json")
+    }
+
+    pub fn load() -> Self {
+        let mut cfg = Self::default();
+        let path = Self::path();
+        if !path.exists() {
+            let legacy = Self::legacy_path();
+            if legacy.exists() {
+                if let Some(dir) = path.parent() {
+                    let _ = std::fs::create_dir_all(dir);
+                }
+                let _ = std::fs::copy(&legacy, &path);
+            }
+        }
+        if let Ok(text) = std::fs::read_to_string(path) {
+            if let Ok(saved) = serde_json::from_str::<PanelConfig>(&text) {
+                cfg = saved;
+            }
+        }
+        cfg.sanitize();
+        cfg
+    }
+
+    pub fn save(&self) {
+        let path = Self::path();
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Ok(text) = serde_json::to_string_pretty(self) {
+            let _ = std::fs::write(path, text);
+        }
+    }
+
+    pub fn sanitize(&mut self) {
+        self.width_fraction = self.width_fraction.clamp(0.05, 0.9);
+        self.opacity = self.opacity.clamp(0.05, 1.0);
+        self.background_alpha = self.background_alpha.clamp(0.0, 1.0);
+        self.font_size = self.font_size.clamp(6.0, 40.0);
+        self.interval_ms = self.interval_ms.clamp(100, 60_000);
+        self.vol_strip_width = self.vol_strip_width.clamp(1, 64);
+        self.vol_hover_width = self.vol_hover_width.clamp(1, 64);
+        self.vol_hit_width = self.vol_hit_width.clamp(self.vol_hover_width, 128);
+        self.battery_thickness = self.battery_thickness.clamp(1, 32);
+    }
+
+    /// 0xRRGGBB -> (r, g, b)
+    pub fn rgb(&self) -> (u8, u8, u8) {
+        (
+            ((self.font_color >> 16) & 0xFF) as u8,
+            ((self.font_color >> 8) & 0xFF) as u8,
+            (self.font_color & 0xFF) as u8,
+        )
+    }
+
+    /// 能量条颜色 0xRRGGBB -> (r, g, b)
+    pub fn bar_rgb(&self) -> (u8, u8, u8) {
+        (
+            ((self.bar_color >> 16) & 0xFF) as u8,
+            ((self.bar_color >> 8) & 0xFF) as u8,
+            (self.bar_color & 0xFF) as u8,
+        )
+    }
+
+    /// 0xRRGGBB -> Win32 COLORREF(0x00BBGGRR)
+    pub fn colorref(&self) -> u32 {
+        let (r, g, b) = self.rgb();
+        ((b as u32) << 16) | ((g as u32) << 8) | r as u32
+    }
+
+    pub fn set_rgb(&mut self, r: u8, g: u8, b: u8) {
+        self.font_color = ((r as u32) << 16) | ((g as u32) << 8) | b as u32;
+    }
+
+    /// 从 COLORREF(0x00BBGGRR) 设置颜色
+    pub fn set_from_colorref(&mut self, colorref: u32) {
+        let r = (colorref & 0xFF) as u8;
+        let g = ((colorref >> 8) & 0xFF) as u8;
+        let b = ((colorref >> 16) & 0xFF) as u8;
+        self.set_rgb(r, g, b);
+    }
+}

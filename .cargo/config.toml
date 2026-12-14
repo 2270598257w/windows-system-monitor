@@ -1,0 +1,4 @@
+# 交付要求：单文件 exe，可直接拷到其他电脑运行。
+# 静态链接 MSVC CRT，运行期只依赖系统 DLL（kernel32/user32/gdi32/shell32/ole32/comdlg32）。
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
