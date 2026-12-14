@@ -9,6 +9,7 @@
 //! - 采集在后台线程完成，UI 线程只负责渲染与交互。
 
 pub mod audio;
+pub mod brightness;
 mod cleanup_ui;
 mod cleanup_dialog;
 pub use cleanup_ui::{
@@ -27,7 +28,7 @@ use std::fs::File;
 use std::io::Write;
 use std::mem::size_of;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -49,34 +50,32 @@ use windows_sys::Win32::UI::Controls::Dialogs::{
     CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW, ChooseColorW, GetOpenFileNameW, OFN_FILEMUSTEXIST,
     OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
-    VK_CONTROL,
-};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL};
 use windows_sys::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, CS_DBLCLKS, DefWindowProcW, DestroyMenu,
-    DispatchMessageW, EnumWindows, GWLP_USERDATA, GetClassNameW, GetCursorPos, GetMessageW,
-    GetForegroundWindow, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
-    GetWindowThreadProcessId, HWND_BOTTOM, HWND_TOP, HWND_TOPMOST,
+    AppendMenuW, CallNextHookEx, CreatePopupMenu, CreateWindowExW, CS_DBLCLKS, DefWindowProcW,
+    DestroyMenu, DispatchMessageW, EnumWindows, GWLP_USERDATA, GetClassNameW, GetCursorPos,
+    GetMessageW, GetForegroundWindow, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
+    GetWindowThreadProcessId, HC_ACTION, HHOOK, HWND_BOTTOM, HWND_TOP, HWND_TOPMOST,
     IDC_ARROW, IDC_HAND, IDI_APPLICATION, IDYES, IsIconic, IsWindowVisible, LoadCursorW, LoadIconW,
     MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_TOPMOST, MB_YESNO, MF_SEPARATOR, MF_STRING, MSG,
-    PM_REMOVE, PeekMessageW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW,
-    SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA, SystemParametersInfoW,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW, SetCursor,
-    SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
-    TranslateMessage, WNDCLASSEXW, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE,
-    WM_DPICHANGED, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER, WM_QUIT,
+    MSLLHOOKSTRUCT, PM_REMOVE, PeekMessageW, MessageBoxW, PostMessageW, PostQuitMessage,
+    RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA, SetWindowsHookExW,
+    SystemParametersInfoW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE,
+    SW_RESTORE, SW_SHOW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage,
+    UnhookWindowsHookEx, WNDCLASSEXW, WH_MOUSE_LL, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER, WM_QUIT,
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::Snapshot;
 use crate::SysMon;
 use audio::AudioControl;
+use brightness::BrightnessControl;
 use config::{PanelConfig, Side};
 use lines::{Action, Extra, History, Line};
 use netprobe::NetProbe;
@@ -86,17 +85,23 @@ use render::Layer;
 const CLASS_NAME: &str = "SysMonPanelWnd";
 const WM_DATA: u32 = WM_APP + 1;
 const WM_TRAY: u32 = WM_APP + 2;
-const WM_MOUSELEAVE: u32 = 0x02A3;
+/// 低级鼠标钩子转发过来的边条事件（w = 原始鼠标消息，l = 屏幕坐标）。
+const WM_BAR: u32 = WM_APP + 3;
 const TIMER_POLL: usize = 1;
 
-/// 音量条窗口宽度（像素）：可见核心只有 1~3 像素，其余留给荧光晕。
+/// 边条窗口宽度（像素）：可见核心只有 1~3 像素，其余留给荧光晕。
 const VOL_WIN_W: i32 = 16;
 /// 面板内侧窄条的宽度（像素）。
 const STRIP_W: i32 = 64;
 /// 音量条固定使用蓝色荧光。
 const VOL_COLOR: (u8, u8, u8) = (0x4D, 0xA3, 0xFF);
-/// 音量条的荧光晕强度（比面板文字更亮，保证有声音时一眼能看出来）。
+/// 亮度条固定使用暖黄色荧光，和音量条一眼可辨。
+const BRIGHT_COLOR: (u8, u8, u8) = (0xFF, 0xD2, 0x4D);
+/// 边条的荧光晕强度（比面板文字更亮，保证有变化时一眼能看出来）。
 const VOL_GLOW: f32 = 1.9;
+
+/// 鼠标钩子回调需要的 App 指针（只在界面线程上读写）。
+static HOOK_APP: AtomicPtr<App> = AtomicPtr::new(null_mut());
 
 const CMD_TOGGLE: usize = 100;
 const CMD_FONT_UP: usize = 101;
@@ -135,16 +140,19 @@ struct App {
     cfg: PanelConfig,
     screen_w: i32,
     screen_h: i32,
+    /// 桌面工作区（不含任务栏）：两条边条与电池条都只落在这个范围里。
+    work: RECT,
     /// 尺寸缩放系数（以 1440p 为基准，按屏幕高度算）
     scale: f32,
     panel: HWND,
     vol: HWND,
-    hit: HWND,
+    bright: HWND,
     bat: HWND,
     pop: HWND,
     strip: HWND,
     panel_layer: Layer,
     vol_layer: Layer,
+    bright_layer: Layer,
     bat_layer: Layer,
     pop_layer: Layer,
     strip_layer: Layer,
@@ -163,10 +171,20 @@ struct App {
     muted: bool,
     /// 实时音频峰值（0~1，已做衰减平滑）
     level: f32,
+    /// 亮度控制器；`None` 表示显示器不支持亮度控制。
+    brightness: Option<BrightnessControl>,
+    /// 当前亮度（0~1）。
+    bright_level: f32,
+    /// 亮度是否已经写过一次启动日志。
+    bright_logged: bool,
     battery: Option<u8>,
-    dragging: bool,
-    drag_button: u32,
-    hovering: bool,
+    /// 正在拖动哪条边条：0 = 没有，1 = 音量，2 = 亮度。
+    drag_target: u8,
+    /// 鼠标是否悬停在音量条 / 亮度条上。
+    hover_vol: bool,
+    hover_bright: bool,
+    /// 低级鼠标钩子句柄（右键触发边条、左键穿透都靠它）。
+    hook: HHOOK,
     interval: Arc<AtomicU32>,
     running: Arc<AtomicBool>,
     probe: Arc<Mutex<NetProbe>>,
@@ -176,7 +194,7 @@ struct App {
     cleanup_running: bool,
     last_second: String,
     last_poll: Instant,
-    /// 上一次拖动音量时重建界面的时刻（限制拖动时的重建频率）。
+    /// 上一次拖动边条时重建界面的时刻（限制拖动时的重建频率）。
     last_drag_set: Instant,
     frames: u32,
     hits_logged: bool,
@@ -230,21 +248,51 @@ unsafe fn close_other_instances() {
     EnumWindows(Some(cb), 0);
 }
 
-/// 音量条可见核心宽度（像素），随屏幕高度自适应。
-unsafe fn vol_core_width(app: &App) -> i32 {
+/// 边条可见核心宽度（像素），随屏幕高度自适应；悬停 / 拖动时变宽。
+unsafe fn bar_core_width(app: &App, active: bool) -> i32 {
     let k = app.scale;
-    if app.hovering || app.dragging {
+    if active {
         ((app.cfg.vol_hover_width as f32 * k).round() as i32).max(2)
     } else {
         ((app.cfg.vol_strip_width as f32 * k).round() as i32).max(1)
     }
 }
 
-/// 音量命中区宽度（像素），随屏幕高度自适应。
+unsafe fn vol_core_width(app: &App) -> i32 {
+    bar_core_width(app, app.hover_vol || app.drag_target == 1)
+}
+
+unsafe fn bright_core_width(app: &App) -> i32 {
+    bar_core_width(app, app.hover_bright || app.drag_target == 2)
+}
+
+/// 边条命中区宽度（像素），随屏幕高度自适应。
 unsafe fn vol_hit_width(app: &App) -> i32 {
     ((app.cfg.vol_hit_width as f32 * app.scale).round() as i32)
-        .max(vol_core_width(app))
+        .max(bar_core_width(app, true))
         .max(8)
+}
+
+/// 命中哪条边条：1 = 音量（左边缘），2 = 亮度（右边缘），0 = 都不在。
+/// 两条边条都只占工作区高度，不会压到任务栏（右下角是"显示桌面"按钮）。
+unsafe fn bar_at(app: &App, pt: POINT) -> u8 {
+    if pt.y < app.work.top || pt.y >= app.work.bottom {
+        return 0;
+    }
+    let hw = vol_hit_width(app);
+    if pt.x >= app.work.left && pt.x < app.work.left + hw {
+        return 1;
+    }
+    if pt.x < app.work.right && pt.x >= app.work.right - hw {
+        return 2;
+    }
+    0
+}
+
+/// 屏幕纵坐标换算成边条的值（0~1）：越靠上越大。
+unsafe fn bar_value_at(app: &App, y: i32) -> f32 {
+    let span = (app.work.bottom - app.work.top).max(1) as f32;
+    (1.0 - (y - app.work.top) as f32 / span).clamp(0.0, 1.0)
 }
 
 /// 桌面工作区（不含任务栏）。任务栏自动隐藏时与屏幕等大。
@@ -268,6 +316,10 @@ unsafe fn layout(app: &mut App) {
     app.screen_h = GetSystemMetrics(SM_CYSCREEN).max(1);
     // 尺寸都按屏幕高度缩放（以 1440p 为基准），换电脑不用改配置
     app.scale = (app.screen_h as f32 / 1440.0).clamp(0.6, 3.0);
+    // 任务栏的位置与大小随时会变：边条和电池条都以工作区为准，不写死任何尺寸。
+    let work = work_area();
+    app.work = work;
+    let bar_h = (work.bottom - work.top).max(1);
 
     let panel_w = ((app.screen_w as f32) * app.cfg.width_fraction).round().max(60.0) as i32;
     let panel_x = match app.cfg.side {
@@ -287,21 +339,33 @@ unsafe fn layout(app: &mut App) {
     app.panel_layer.resize(panel_x, 0, panel_w, app.screen_h);
 
     let k = app.scale;
-    let vol_win_w = ((VOL_WIN_W as f32 * k).round() as i32).max(10);
+    let bar_win_w = ((VOL_WIN_W as f32 * k).round() as i32).max(10);
+    // 左边缘：音量条；右边缘：亮度条。两条都只占工作区高度，底边在任务栏上沿之上。
     SetWindowPos(
         app.vol,
         HWND_TOPMOST,
-        0,
-        0,
-        vol_win_w,
-        app.screen_h,
+        work.left,
+        work.top,
+        bar_win_w,
+        bar_h,
         SWP_NOACTIVATE | SWP_SHOWWINDOW,
     );
-    app.vol_layer.resize(0, 0, vol_win_w, app.screen_h);
+    app.vol_layer.resize(work.left, work.top, bar_win_w, bar_h);
+    let bright_x = (work.right - bar_win_w).max(work.left);
+    SetWindowPos(
+        app.bright,
+        HWND_TOPMOST,
+        bright_x,
+        work.top,
+        bar_win_w,
+        bar_h,
+        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+    );
+    app.bright_layer
+        .resize(bright_x, work.top, bar_win_w, bar_h);
 
     // 电池条贴在工作区底边（任务栏上沿）之上，不再落到屏幕最底一行被任务栏挡住。
     let th = ((app.cfg.battery_thickness as f32 * k).round() as i32).max(2);
-    let work = work_area();
     let bat_x = work.left;
     let bat_w = (work.right - work.left).max(1);
     let bat_y = (work.bottom - th).max(work.top);
@@ -333,7 +397,7 @@ unsafe fn layout(app: &mut App) {
     );
     app.strip_layer.resize(strip_x, 0, strip_w, app.screen_h);
 
-    layout_vol(app);
+    render_bars(app);
     render_all(app);
 }
 
@@ -355,24 +419,16 @@ unsafe fn render_strip(app: &mut App) {
     render::draw_strip(&mut app.strip_layer, &cells, opacity, rgb, bar);
 }
 
-/// 只调整音量条与命中窗口（悬停 / 拖动时可见宽度与命中区会变大）。
-unsafe fn layout_vol(app: &mut App) {
-    let hw = vol_hit_width(app);
-    SetWindowPos(
-        app.hit,
-        HWND_TOPMOST,
-        0,
-        0,
-        hw,
-        app.screen_h,
-        SWP_NOACTIVATE | SWP_SHOWWINDOW,
-    );
+/// 重画两条边条（悬停 / 拖动时可见宽度会变大）。
+unsafe fn render_bars(app: &mut App) {
     render_vol(app);
+    render_bright(app);
 }
 
 unsafe fn render_all(app: &mut App) {
     render_panel(app);
     render_vol(app);
+    render_bright(app);
     render_bat(app);
     render_strip(app);
 }
@@ -452,6 +508,42 @@ unsafe fn render_vol(app: &mut App) {
         .present(opacity, 0.0, VOL_COLOR, VOL_COLOR, render::BAR2_RGB, VOL_GLOW);
 }
 
+/// 亮度条：贴在工作区右边缘，风格与音量条一致（1 像素核心 + 荧光晕）。
+unsafe fn render_bright(app: &mut App) {
+    let supported = app
+        .brightness
+        .as_ref()
+        .map(|b| b.value().is_some())
+        .unwrap_or(false);
+    if !supported {
+        ShowWindow(app.bright, SW_HIDE);
+        return;
+    }
+    ShowWindow(app.bright, SW_SHOW);
+    let w = app.bright_layer.w;
+    let h = app.bright_layer.h;
+    let core = bright_core_width(app).min(w);
+    // 核心贴屏幕右边缘：窗口里左边那部分留给荧光晕。
+    let x = w - core;
+    app.bright_layer.clear();
+    app.bright_layer.rect_bar(x, 0, core, h, 36);
+    let filled = ((h as f32) * app.bright_level).round().clamp(0.0, h as f32) as i32;
+    if filled > 0 {
+        app.bright_layer.rect_bar(x, h - filled, core, filled, 235);
+    }
+    app.bright_layer
+        .zone_bar(x, h - filled, core, filled, 1.0, 2);
+    let opacity = (app.cfg.opacity + 0.15).clamp(0.3, 1.0);
+    app.bright_layer.present(
+        opacity,
+        0.0,
+        BRIGHT_COLOR,
+        BRIGHT_COLOR,
+        render::BAR2_RGB,
+        VOL_GLOW,
+    );
+}
+
 unsafe fn render_bat(app: &mut App) {
     let Some(level) = app.battery else {
         ShowWindow(app.bat, SW_HIDE);
@@ -474,11 +566,11 @@ unsafe fn render_bat(app: &mut App) {
     app.bat_layer.present(opacity, 0.0, rgb, bar, render::BAR2_RGB, render::GLOW);
 }
 
-unsafe fn show_popup(app: &mut App, text: &str, x: i32, y: i32) {
+unsafe fn show_popup(app: &mut App, text: &str, x: i32, y: i32, color: (u8, u8, u8)) {
     let w = 132;
     let h = 30;
     let px = (x + 14).min(app.screen_w - w - 4).max(0);
-    let py = (y + 14).min(app.screen_h - h - 4).max(0);
+    let py = (y + 14).min(app.work.bottom - h - 4).max(0);
     SetWindowPos(
         app.pop,
         HWND_TOPMOST,
@@ -495,7 +587,7 @@ unsafe fn show_popup(app: &mut App, text: &str, x: i32, y: i32) {
     app.pop_layer
         .text(text, 8, 0, w - 16, h, 255, render::Align::Center);
     app.pop_layer
-        .present(1.0, 0.75, VOL_COLOR, VOL_COLOR, render::BAR2_RGB, VOL_GLOW);
+        .present(1.0, 0.75, color, color, render::BAR2_RGB, VOL_GLOW);
 }
 
 unsafe fn hide_popup(app: &mut App) {
@@ -523,6 +615,18 @@ unsafe fn poll_devices(app: &mut App) -> bool {
     if battery != app.battery {
         app.battery = battery;
         changed = true;
+    }
+
+    // 亮度由后台线程异步读取；拖动过程中以用户给的值为准，不被回读覆盖。
+    if let Some(v) = app.brightness.as_ref().and_then(|b| b.value()) {
+        if !app.bright_logged {
+            app.bright_logged = true;
+            log_line(app, &format!("亮度控制已就绪（当前 {:.0}%）", v * 100.0));
+        }
+        if app.drag_target != 2 && (v - app.bright_level).abs() > 0.005 {
+            app.bright_level = v;
+            changed = true;
+        }
     }
     changed
 }
@@ -601,6 +705,27 @@ unsafe fn set_volume(app: &mut App, v: f32) {
     render_vol(app);
     rebuild_lines(app);
     render_panel(app);
+}
+
+/// 亮度只在后台线程下发（显示器 DDC/CI 很慢），这里只更新界面与目标值。
+unsafe fn set_brightness(app: &mut App, v: f32) {
+    let v = v.clamp(0.0, 1.0);
+    app.bright_level = v;
+    if let Some(b) = app.brightness.as_ref() {
+        b.set(v);
+    }
+    log_line(app, &format!("设置亮度 {:.0}%", v * 100.0));
+    render_bright(app);
+}
+
+/// 按屏幕纵坐标设置某条边条的值：1 = 音量，2 = 亮度。
+unsafe fn apply_bar(app: &mut App, target: u8, y: i32) {
+    let v = bar_value_at(app, y);
+    if target == 1 {
+        set_volume(app, v);
+    } else if target == 2 {
+        set_brightness(app, v);
+    }
 }
 
 unsafe fn confirm_box(title: &str, text: &str) -> bool {
@@ -1124,6 +1249,128 @@ unsafe fn handle_command(app: *mut App, cmd: usize) {
     layout(&mut *app);
 }
 
+/// 低级鼠标钩子：边条改成"右键触发、左键穿透"后，边条窗口本身必须完全穿透，
+/// 只能靠钩子在系统层面截获右键；左键一律不拦截，交给下面的窗口正常处理。
+unsafe extern "system" fn mouse_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 {
+        let app_ptr = HOOK_APP.load(Ordering::Relaxed);
+        if !app_ptr.is_null() {
+            let ms = &*(l as *const MSLLHOOKSTRUCT);
+            if bar_event_for(app_ptr, w as u32, ms.pt) {
+                let packed = ((ms.pt.x & 0xFFFF) | ((ms.pt.y & 0xFFFF) << 16)) as isize;
+                PostMessageW((*app_ptr).panel, WM_BAR, w, packed);
+                // 吞掉这次右键：桌面菜单 / 下面的窗口不会收到。
+                return 1;
+            }
+        }
+    }
+    CallNextHookEx(null_mut(), code, w, l)
+}
+
+/// 这次鼠标事件是否与边条有关（落在命中区里，或正在拖动）。
+unsafe fn bar_event_for(app: *const App, msg: u32, pt: POINT) -> bool {
+    let a = &*app;
+    match msg {
+        WM_RBUTTONDOWN | WM_RBUTTONUP => a.drag_target != 0 || bar_at(a, pt) != 0,
+        // 移动事件只在"进出命中区"或"拖动中"时才需要处理，避免每个移动都发消息。
+        WM_MOUSEMOVE => a.drag_target != 0 || bar_at(a, pt) != 0 || a.hover_vol || a.hover_bright,
+        _ => false,
+    }
+}
+
+/// 处理钩子转发过来的边条事件（右键按下 / 拖动 / 松开）。
+unsafe fn handle_bar_event(app: *mut App, msg: u32, l: LPARAM) {
+    let x = (l & 0xFFFF) as i16 as i32;
+    let y = ((l >> 16) & 0xFFFF) as i16 as i32;
+    let which = bar_at(&*app, POINT { x, y });
+    match msg {
+        WM_RBUTTONDOWN => {
+            if which == 0 {
+                return;
+            }
+            if which == 1 && (*app).audio.is_none() {
+                return;
+            }
+            if which == 2
+                && (*app)
+                    .brightness
+                    .as_ref()
+                    .and_then(|b| b.value())
+                    .is_none()
+            {
+                return;
+            }
+            (*app).drag_target = which;
+            (*app).last_drag_set = Instant::now();
+            apply_bar(&mut *app, which, y);
+            show_bar_popup(app, which, x, y);
+        }
+        WM_MOUSEMOVE => {
+            let drag = (*app).drag_target;
+            if drag != 0 {
+                if (*app).last_drag_set.elapsed() >= Duration::from_millis(33) {
+                    // 拖动时鼠标消息很密集：限制到约 30 次/秒，避免每个消息都全屏重排。
+                    (*app).last_drag_set = Instant::now();
+                    apply_bar(&mut *app, drag, y);
+                    show_bar_popup(app, drag, x, y);
+                }
+                return;
+            }
+            let hv = which == 1;
+            let hb = which == 2;
+            if hv != (*app).hover_vol || hb != (*app).hover_bright {
+                (*app).hover_vol = hv;
+                (*app).hover_bright = hb;
+                render_bars(&mut *app);
+                if !hv && !hb {
+                    hide_popup(&mut *app);
+                }
+            }
+            if hv || hb {
+                show_bar_popup(app, which, x, y);
+            }
+        }
+        WM_RBUTTONUP => {
+            let drag = (*app).drag_target;
+            if drag == 0 {
+                return;
+            }
+            // 松手时按最终位置再设一次，保证拖动被节流后数值仍然准确。
+            apply_bar(&mut *app, drag, y);
+            (*app).drag_target = 0;
+            (*app).hover_vol = which == 1;
+            (*app).hover_bright = which == 2;
+            render_bars(&mut *app);
+            if which != 0 {
+                show_bar_popup(app, which, x, y);
+            } else {
+                hide_popup(&mut *app);
+            }
+        }
+        _ => {}
+    }
+}
+
+unsafe fn show_bar_popup(app: *mut App, which: u8, x: i32, y: i32) {
+    if which == 1 {
+        show_popup(
+            &mut *app,
+            &format!("音量 {:.0}%", (*app).volume * 100.0),
+            x,
+            y,
+            VOL_COLOR,
+        );
+    } else {
+        show_popup(
+            &mut *app,
+            &format!("亮度 {:.0}%", (*app).bright_level * 100.0),
+            x,
+            y,
+            BRIGHT_COLOR,
+        );
+    }
+}
+
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     let app_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App;
     if app_ptr.is_null() {
@@ -1216,6 +1463,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                 app.last_poll = Instant::now();
                 if poll_devices(app) {
                     render_bat(app);
+                    render_bars(app);
                     panel_dirty = true;
                 }
             }
@@ -1250,10 +1498,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
         WM_MOUSEWHEEL => {
             let delta = ((w >> 16) & 0xFFFF) as i16;
             let up = delta > 0;
-            if hwnd == app.hit {
-                let step = if up { 0.02 } else { -0.02 };
-                set_volume(app, app.volume + step);
-            } else if hwnd == app.panel {
+            if hwnd == app.panel {
                 // 滚轮坐标是屏幕坐标，换算成面板客户区坐标
                 let sx = (l & 0xFFFF) as i16 as i32;
                 let sy = ((l >> 16) & 0xFFFF) as i16 as i32;
@@ -1291,16 +1536,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             0
         }
         WM_LBUTTONDOWN => {
-            if hwnd == app.hit {
-                let y = ((l >> 16) & 0xFFFF) as i32;
-                app.dragging = true;
-                app.drag_button = 1;
-                SetCapture(app.hit);
-                set_volume(app, 1.0 - y as f32 / app.screen_h as f32);
-                let mut pt = POINT { x: 0, y: 0 };
-                GetCursorPos(&mut pt);
-                show_popup(app, &format!("音量 {:.0}%", app.volume * 100.0), pt.x, pt.y);
-            } else if hwnd == app.panel {
+            if hwnd == app.panel {
                 let x = (l & 0xFFFF) as i16 as i32;
                 let y = ((l >> 16) & 0xFFFF) as i16 as i32;
                 let hit = hit_test(app, x, y);
@@ -1327,92 +1563,30 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             }
             0
         }
-        WM_RBUTTONDOWN => {
-            if hwnd == app.hit {
-                let y = ((l >> 16) & 0xFFFF) as i32;
-                app.dragging = true;
-                app.drag_button = 2;
-                SetCapture(app.hit);
-                set_volume(app, 1.0 - y as f32 / app.screen_h as f32);
-                let mut pt = POINT { x: 0, y: 0 };
-                GetCursorPos(&mut pt);
-                show_popup(app, &format!("音量 {:.0}%", app.volume * 100.0), pt.x, pt.y);
-            }
+        // 边条的右键 / 拖动 / 悬停都由低级鼠标钩子转发过来（边条窗口本身完全穿透）。
+        WM_BAR => {
+            handle_bar_event(app_ptr, w as u32, l);
             0
         }
-        WM_MOUSEMOVE => {
-            if hwnd == app.hit {
-                if !app.hovering {
-                    app.hovering = true;
-                    let mut tme: TRACKMOUSEEVENT = std::mem::zeroed();
-                    tme.cbSize = size_of::<TRACKMOUSEEVENT>() as u32;
-                    tme.dwFlags = TME_LEAVE;
-                    tme.hwndTrack = hwnd;
-                    TrackMouseEvent(&mut tme);
-                    layout_vol(app);
-                }
-                let y = ((l >> 16) & 0xFFFF) as i32;
-                if app.dragging && app.last_drag_set.elapsed() >= Duration::from_millis(33) {
-                    // 拖动时鼠标消息很密集：限制到约 30 次/秒，避免每个消息都全屏重排。
-                    app.last_drag_set = Instant::now();
-                    set_volume(app, 1.0 - y as f32 / app.screen_h as f32);
-                }
-                let mut pt = POINT { x: 0, y: 0 };
-                GetCursorPos(&mut pt);
-                show_popup(app, &format!("音量 {:.0}%", app.volume * 100.0), pt.x, pt.y);
-            }
-            0
-        }
-        WM_LBUTTONUP | WM_RBUTTONUP => {
-            let button = if msg == WM_LBUTTONUP { 1 } else { 2 };
-            if hwnd == app.hit && app.dragging && app.drag_button == button {
-                // 松手时按最终位置再设一次，保证拖动被节流后音量仍然准确。
-                let y = ((l >> 16) & 0xFFFF) as i32;
-                set_volume(app, 1.0 - y as f32 / app.screen_h as f32);
-                app.dragging = false;
-                app.drag_button = 0;
-                ReleaseCapture();
-                let mut pt = POINT { x: 0, y: 0 };
-                GetCursorPos(&mut pt);
-                if pt.x >= vol_hit_width(app) {
-                    app.hovering = false;
-                    hide_popup(app);
-                }
-                layout_vol(app);
-                return 0;
-            }
-            if hwnd == app.panel && msg == WM_RBUTTONUP {
+        WM_RBUTTONUP => {
+            if hwnd == app.panel {
                 show_menu(app_ptr, hwnd);
             }
             0
         }
-        WM_MOUSELEAVE => {
-            if hwnd == app.hit {
-                app.hovering = false;
-                if !app.dragging {
-                    hide_popup(app);
-                    layout_vol(app);
-                }
-            }
-            0
-        }
         WM_SETCURSOR => {
-            // 鼠标移到可点击/可拖动区域时换成手型指针
-            if hwnd == app.panel || hwnd == app.hit {
+            // 鼠标移到可点击区域时换成手型指针
+            if hwnd == app.panel {
                 let mut pt = POINT { x: 0, y: 0 };
                 GetCursorPos(&mut pt);
-                let over = if hwnd == app.hit {
-                    true
-                } else {
-                    let cx = pt.x - app.panel_layer.x;
-                    let cy = pt.y - app.panel_layer.y;
-                    hit_test(app, cx, cy).is_some()
-                        || app
-                            .layout
-                            .proc_area
-                            .map(|(x, y, w, h)| cx >= x && cx < x + w && cy >= y && cy < y + h)
-                            .unwrap_or(false)
-                };
+                let cx = pt.x - app.panel_layer.x;
+                let cy = pt.y - app.panel_layer.y;
+                let over = hit_test(app, cx, cy).is_some()
+                    || app
+                        .layout
+                        .proc_area
+                        .map(|(x, y, w, h)| cx >= x && cx < x + w && cy >= y && cy < y + h)
+                        .unwrap_or(false);
                 if over {
                     SetCursor(LoadCursorW(null_mut(), IDC_HAND));
                     return 1;
@@ -1635,9 +1809,9 @@ pub fn run(mut cfg: PanelConfig, opts: RunOptions<'_>) -> Result<()> {
             Side::Left => 0,
             Side::Right => screen_w - panel_w,
         };
-        let hw = cfg.vol_strip_width.max(1);
         let th = cfg.battery_thickness.max(1);
         let work = work_area();
+        let bar_h = (work.bottom - work.top).max(1);
         let bat_x = work.left;
         let bat_w = (work.right - work.left).max(1);
         let bat_y = (work.bottom - th).max(work.top);
@@ -1649,19 +1823,20 @@ pub fn run(mut cfg: PanelConfig, opts: RunOptions<'_>) -> Result<()> {
             panel_w,
             screen_h,
         );
+        // 两条边条都完全穿透：左键永远落到下面的窗口，右键由低级鼠标钩子截获。
         let vol = create_window(
             WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT,
-            0,
-            0,
+            work.left,
+            work.top,
             VOL_WIN_W,
-            screen_h,
+            bar_h,
         );
-        let hit = create_window(
-            WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
-            0,
-            0,
-            hw,
-            screen_h,
+        let bright = create_window(
+            WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT,
+            (work.right - VOL_WIN_W).max(work.left),
+            work.top,
+            VOL_WIN_W,
+            bar_h,
         );
         let bat = create_window(
             WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT,
@@ -1686,7 +1861,7 @@ pub fn run(mut cfg: PanelConfig, opts: RunOptions<'_>) -> Result<()> {
         );
         if panel.is_null()
             || vol.is_null()
-            || hit.is_null()
+            || bright.is_null()
             || bat.is_null()
             || pop.is_null()
             || strip.is_null()
@@ -1696,8 +1871,16 @@ pub fn run(mut cfg: PanelConfig, opts: RunOptions<'_>) -> Result<()> {
 
         let panel_layer = Layer::new(panel, panel_x, 0, panel_w, screen_h)
             .ok_or_else(|| anyhow!("创建面板位图失败"))?;
-        let vol_layer = Layer::new(vol, 0, 0, VOL_WIN_W, screen_h)
+        let vol_layer = Layer::new(vol, work.left, work.top, VOL_WIN_W, bar_h)
             .ok_or_else(|| anyhow!("创建音量条位图失败"))?;
+        let bright_layer = Layer::new(
+            bright,
+            (work.right - VOL_WIN_W).max(work.left),
+            work.top,
+            VOL_WIN_W,
+            bar_h,
+        )
+        .ok_or_else(|| anyhow!("创建亮度条位图失败"))?;
         let bat_layer = Layer::new(bat, bat_x, bat_y, bat_w, th)
             .ok_or_else(|| anyhow!("创建电池条位图失败"))?;
         let pop_layer =
@@ -1722,15 +1905,17 @@ pub fn run(mut cfg: PanelConfig, opts: RunOptions<'_>) -> Result<()> {
             cfg: cfg.clone(),
             screen_w,
             screen_h,
+            work,
             scale: 1.0,
             panel,
             vol,
-            hit,
+            bright,
             bat,
             pop,
             strip,
             panel_layer,
             vol_layer,
+            bright_layer,
             bat_layer,
             pop_layer,
             strip_layer,
@@ -1746,10 +1931,14 @@ pub fn run(mut cfg: PanelConfig, opts: RunOptions<'_>) -> Result<()> {
             volume: 0.0,
             muted: false,
             level: 0.0,
+            brightness: Some(BrightnessControl::new()),
+            bright_level: 0.0,
+            bright_logged: false,
             battery: None,
-            dragging: false,
-            drag_button: 0,
-            hovering: false,
+            drag_target: 0,
+            hover_vol: false,
+            hover_bright: false,
+            hook: null_mut(),
             interval: Arc::clone(&interval),
             running: Arc::clone(&running),
             probe: Arc::clone(&probe),
@@ -1770,7 +1959,7 @@ pub fn run(mut cfg: PanelConfig, opts: RunOptions<'_>) -> Result<()> {
         });
 
         let app_ptr: *mut App = &mut *app;
-        for h in [panel, vol, hit, bat, pop, strip] {
+        for h in [panel, vol, bright, bat, pop, strip] {
             SetWindowLongPtrW(h, GWLP_USERDATA, app_ptr as isize);
         }
 
@@ -1802,9 +1991,11 @@ pub fn run(mut cfg: PanelConfig, opts: RunOptions<'_>) -> Result<()> {
         }
         poll_devices(&mut app);
         let state = format!(
-            "屏幕 {}x{}，音量 {:.0}%（静音 {}），电池 {:?}",
+            "屏幕 {}x{}，工作区 {}x{}，音量 {:.0}%（静音 {}），电池 {:?}",
             app.screen_w,
             app.screen_h,
+            app.work.right - app.work.left,
+            app.work.bottom - app.work.top,
             app.volume * 100.0,
             app.muted,
             app.battery
@@ -1813,6 +2004,15 @@ pub fn run(mut cfg: PanelConfig, opts: RunOptions<'_>) -> Result<()> {
         // 先画一帧占位内容，让用户在采集线程完成首轮查询前就看到面板
         app.lines = lines::startup_lines();
         layout(&mut app);
+
+        // ---- 低级鼠标钩子：边条右键触发、左键穿透 ----
+        let hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), hinst, 0);
+        if hook.is_null() {
+            log_line(&mut app, "鼠标钩子安装失败：边条无法响应右键");
+        } else {
+            app.hook = hook;
+            HOOK_APP.store(app_ptr, Ordering::Release);
+        }
 
         // ---- 网络探测线程（公网 IP / 无线信号 / 百度延时） ----
         netprobe::spawn(Arc::clone(&probe), Arc::clone(&running));
@@ -1878,6 +2078,15 @@ pub fn run(mut cfg: PanelConfig, opts: RunOptions<'_>) -> Result<()> {
             DispatchMessageW(&msg);
         }
 
+        // 退出前必须摘掉钩子，否则系统会把鼠标事件发给已经消失的进程。
+        HOOK_APP.store(null_mut(), Ordering::Release);
+        if !app.hook.is_null() {
+            UnhookWindowsHookEx(app.hook);
+            app.hook = null_mut();
+        }
+        if let Some(b) = app.brightness.as_ref() {
+            b.shutdown();
+        }
         app.cfg.save();
         app.running.store(false, Ordering::Relaxed);
         log_line(&mut app, "面板已退出");
