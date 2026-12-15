@@ -1305,6 +1305,25 @@ pub fn build(s: &Snapshot, extra: &mut Extra<'_>, hist: &History) -> Vec<Line> {
     bar.side = true;
     bar.level = Level::from_percent(c.usage_percent);
     out.push(bar);
+    // 驱动卡顿的直接证据：CPU 总占用不高但鼠标键盘发涩、音频爆音时，看这一行。
+    if s.perf.dpc_time_percent.is_some() || s.perf.interrupt_time_percent.is_some() {
+        let mut l = Line::kv(
+            "DPC / 中断",
+            format!(
+                "{} / {}",
+                s.perf
+                    .dpc_time_percent
+                    .map(|v| format!("{v:.1}%"))
+                    .unwrap_or_else(|| "-".into()),
+                s.perf
+                    .interrupt_time_percent
+                    .map(|v| format!("{v:.1}%"))
+                    .unwrap_or_else(|| "-".into()),
+            ),
+        );
+        l.side = true;
+        out.push(l);
+    }
     // 多路 CPU：每颗物理 CPU 单独一条占用条，双路 / 多路会自动多出对应行。
     if c.sockets.len() > 1 {
         for (i, s) in c.sockets.iter().enumerate() {
@@ -1576,6 +1595,29 @@ pub fn build(s: &Snapshot, extra: &mut Extra<'_>, hist: &History) -> Vec<Line> {
         line.wave_level2 = tier_level(tier);
         line.speed = true;
         out.push(line);
+        // 磁盘"卡不卡"最直接的指标：速率再高，响应延迟大也会让程序启动、打开文件明显顿。
+        if p.io.avg_transfer_ms.is_some() || p.io.percent_busy.is_some() {
+            let mut l = Line::kv(
+                format!("盘{idx} 响应"),
+                format!(
+                    "{} ms · 队列 {} · 占用 {}",
+                    p.io
+                        .avg_transfer_ms
+                        .map(|v| format!("{v:.1}"))
+                        .unwrap_or_else(|| "-".into()),
+                    p.io
+                        .avg_queue_length
+                        .map(|v| format!("{v:.2}"))
+                        .unwrap_or_else(|| "-".into()),
+                    p.io
+                        .percent_busy
+                        .map(|v| format!("{v:.0}%"))
+                        .unwrap_or_else(|| "-".into()),
+                ),
+            );
+            l.side = true;
+            out.push(l);
+        }
     }
 
     for v in volumes.iter().take(6) {
@@ -1669,6 +1711,39 @@ pub fn build(s: &Snapshot, extra: &mut Extra<'_>, hist: &History) -> Vec<Line> {
         let mut l = Line::kv("进程网络榜", "TCP 权限受限 · I/O 近似");
         l.side = true;
         out.push(l);
+    }
+    // 网络"慢"的核心指标：带宽没占满也可能卡，重传率和延迟才是真实体验。
+    if let Some(retrans) = s.perf.tcp_retransmits_per_sec {
+        let mut l = Line::kv(
+            "TCP 重传",
+            format!(
+                "{retrans:.1}/秒 · {}",
+                s.perf
+                    .tcp_retransmit_ratio
+                    .map(|v| format!("{:.2}%", v * 100.0))
+                    .unwrap_or_else(|| "-".into()),
+            ),
+        );
+        l.side = true;
+        out.push(l);
+    }
+    {
+        let q = &s.net_quality;
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(v) = q.wifi_signal_dbm {
+            parts.push(format!("Wi-Fi {v:.0} dBm"));
+        }
+        if let Some(v) = q.gateway_latency_ms {
+            parts.push(format!("网关 {v:.0} ms"));
+        }
+        if let Some(v) = q.internet_latency_ms {
+            parts.push(format!("外网 {v:.0} ms"));
+        }
+        if !parts.is_empty() {
+            let mut l = Line::kv("信号 / 延迟", parts.join(" · "));
+            l.side = true;
+            out.push(l);
+        }
     }
     // 每个物理通道独立波形；虚拟网卡不参与这里的展示。
     let mut nics: Vec<&crate::network::NetInterface> = s
@@ -1819,6 +1894,20 @@ pub fn build(s: &Snapshot, extra: &mut Extra<'_>, hist: &History) -> Vec<Line> {
 
     // ---- 进程占用（双击打开资源管理器，可滚轮翻看） ----
     out.push(Line::section("进程占用（双击打开资源管理器 · 滚轮翻看 · 右侧强制关闭）"));
+    // 句柄泄漏的早期信号：某个进程句柄数持续上涨，界面会越来越卡。
+    if let Some((handles, proc)) = s
+        .usage
+        .dynamic
+        .all_processes
+        .iter()
+        .filter_map(|p| p.handle_count.map(|h| (h, p)))
+        .max_by_key(|(h, _)| *h)
+    {
+        out.push(Line::kv(
+            "句柄最多",
+            format!("{} · {} 个", short(&proc.name, 18), handles),
+        ));
+    }
     let rows = process_lines(s, extra.proc_scroll);
     if rows.is_empty() {
         out.push(Line::note("正在获取进程列表…"));
