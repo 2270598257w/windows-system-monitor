@@ -160,3 +160,16 @@ src/
 ---
 
 *Windows 系统监控 · Rust · 单文件 · 零依赖*
+## 第三方组件
+
+安装包内的 `Argus.exe`（资源管理器）是 **Ray-lea/Argus** 的修改版，按 **AGPL-3.0-or-later** 分发，与本项目自身的 MIT 许可无关。
+
+- 上游源码：https://github.com/Ray-lea/Argus （本包基于 `dec6d37`，v0.8.0）
+- 本项目对其所做的修改：`Argus-reveal-pid.patch`（新增 `--reveal-pid <pid>` 命令行参数，让面板双击进程行时能直接定位到该进程）
+
+重新构建：先构建任务管理器辅助程序，再构建主程序
+
+```bash
+cargo build --profile quick -p argus-service --bin argus-taskmgr-launcher --bin argus-taskmgr-recover
+cargo build --profile quick
+```
