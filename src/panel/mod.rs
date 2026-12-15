@@ -2787,7 +2787,7 @@ pub fn run(mut cfg: PanelConfig, opts: RunOptions<'_>) -> Result<()> {
             Shell_NotifyIconW(NIM_ADD, &nid);
         }
 
-        SetTimer(panel, TIMER_POLL, 50, None);
+        SetTimer(panel, TIMER_POLL, 47, None);
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
