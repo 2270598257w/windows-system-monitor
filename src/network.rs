@@ -5,11 +5,15 @@
 //! 避免相同适配器描述的双网卡互相覆盖。JSON 保留全部逻辑接口，合计只统计物理通道。
 
 use std::collections::HashMap;
+use std::net::{SocketAddr, TcpStream};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use sysinfo::{Networks, System};
 
-use crate::util::{NS_CIMV2, NS_STDCIMV2, Wmi, row_bool, row_list, row_str, row_u64};
+use crate::util::{
+    NS_CIMV2, NS_STDCIMV2, NS_WMI, Wmi, row_bool, row_f64, row_list, row_str, row_u64,
+};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -424,6 +428,201 @@ pub fn physical_totals(interfaces: &[NetInterface]) -> (u64, u64, f64, f64) {
                 dtx + n.tx_bytes_per_sec.max(0.0),
             )
         })
+}
+
+/// 网络质量：无线信号强度与到网关 / 公网的连接延迟。
+///
+/// 延迟探测要等 TCP 握手（最多几百毫秒），所以只在后台线程里跑；
+/// 实时快照只读取后台线程最近一次发布的结果，主采集循环不会被它卡住。
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct NetQuality {
+    /// 无线网卡接收信号强度（dBm，负值；约 -50 极好、-70 可用、-80 以下很差）。
+    pub wifi_signal_dbm: Option<f64>,
+    /// 到默认网关的 TCP 连接耗时（毫秒）；不可达时为空。
+    pub gateway_latency_ms: Option<f64>,
+    /// 到公网参考地址的 TCP 连接耗时（毫秒）；不可达时为空。
+    pub internet_latency_ms: Option<f64>,
+    /// 本次探测的时刻。
+    #[serde(skip)]
+    pub sampled_at: Option<Instant>,
+}
+
+/// Wi-Fi 信号强度（dBm）。
+///
+/// 直接调用 `wlanapi.dll`：不启动任何外部进程、不需要管理员权限，单次查询在微秒级。
+/// `MSNdis_80211_ReceivedSignalStrength` 这个 WMI 类在部分新驱动上不暴露，只作兜底。
+mod wlan {
+    use std::ffi::c_void;
+
+    type Handle = *mut c_void;
+
+    #[repr(C)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    #[repr(C)]
+    struct InterfaceInfo {
+        guid: Guid,
+        description: [u16; 256],
+        state: u32,
+    }
+
+    #[repr(C)]
+    struct InterfaceInfoList {
+        count: u32,
+        index: u32,
+        /// 柔性数组：实际有 `count` 个元素。
+        interfaces: [InterfaceInfo; 1],
+    }
+
+    /// `wlan_intf_opcode_rssi`：返回 4 字节的有符号 dBm 值。
+    const OPCODE_RSSI: i32 = 0x1000_0102;
+
+    #[link(name = "wlanapi")]
+    unsafe extern "system" {
+        fn WlanOpenHandle(
+            version: u32,
+            reserved: *const c_void,
+            negotiated: *mut u32,
+            handle: *mut Handle,
+        ) -> u32;
+        fn WlanEnumInterfaces(
+            handle: Handle,
+            reserved: *const c_void,
+            list: *mut *mut InterfaceInfoList,
+        ) -> u32;
+        fn WlanQueryInterface(
+            handle: Handle,
+            guid: *const Guid,
+            opcode: i32,
+            reserved: *const c_void,
+            size: *mut u32,
+            data: *mut *mut c_void,
+            value_type: *mut i32,
+        ) -> u32;
+        fn WlanFreeMemory(mem: *mut c_void);
+        fn WlanCloseHandle(handle: Handle, reserved: *const c_void) -> u32;
+    }
+
+    /// 当前已连接无线网卡里信号最强的那一个（dBm）；没有无线网卡或未连接时为空。
+    pub fn rssi_dbm() -> Option<f64> {
+        // SAFETY: 全部参数与结构体都按 wlanapi.h 的布局声明；
+        // 返回的内存由 WlanFreeMemory 释放，指针在释放前都已判空。
+        unsafe {
+            let mut negotiated = 0u32;
+            let mut handle: Handle = std::ptr::null_mut();
+            if WlanOpenHandle(2, std::ptr::null(), &mut negotiated, &mut handle) != 0 {
+                return None;
+            }
+            let mut list: *mut InterfaceInfoList = std::ptr::null_mut();
+            if WlanEnumInterfaces(handle, std::ptr::null(), &mut list) != 0 || list.is_null() {
+                WlanCloseHandle(handle, std::ptr::null());
+                return None;
+            }
+            let count = (*list).count as usize;
+            let base = std::ptr::addr_of!((*list).interfaces) as *const InterfaceInfo;
+            let mut best: Option<i32> = None;
+            for i in 0..count {
+                let info = &*base.add(i);
+                let mut size = 0u32;
+                let mut data: *mut c_void = std::ptr::null_mut();
+                let mut value_type = 0i32;
+                let ok = WlanQueryInterface(
+                    handle,
+                    &info.guid,
+                    OPCODE_RSSI,
+                    std::ptr::null(),
+                    &mut size,
+                    &mut data,
+                    &mut value_type,
+                ) == 0
+                    && !data.is_null()
+                    && size >= 4;
+                if ok {
+                    let v = *(data as *const i32);
+                    WlanFreeMemory(data);
+                    // 未连接的接口返回 0 或正数，只有负值才是真实的 dBm。
+                    if v < 0 {
+                        best = Some(best.map_or(v, |b| b.max(v)));
+                    }
+                }
+            }
+            WlanFreeMemory(list as *mut c_void);
+            WlanCloseHandle(handle, std::ptr::null());
+            best.map(|v| v as f64)
+        }
+    }
+}
+
+/// 单次探测的等待上限：超时即视为不可达，不会一直挂着。
+const PROBE_TIMEOUT: Duration = Duration::from_millis(800);
+
+/// 采集网络质量。慢且会阻塞，只适合在后台线程调用。
+pub fn collect_quality(wmi: &mut Wmi) -> NetQuality {
+    let mut q = NetQuality::default();
+
+    q.wifi_signal_dbm = wlan::rssi_dbm();
+    if q.wifi_signal_dbm.is_none() {
+        // 兜底：老驱动走 WMI 类。
+        if let Some(row) = wmi.row(
+            NS_WMI,
+            "SELECT Ndis80211ReceivedSignalStrength FROM MSNdis_80211_ReceivedSignalStrength",
+        ) {
+            q.wifi_signal_dbm = row_f64(&row, "Ndis80211ReceivedSignalStrength");
+        }
+    }
+
+    // 默认网关：路由表里目的 0.0.0.0 的下一跳可能有好几个（多网卡同时在线），
+    // 逐个试 53 / 80 端口，取最快的那条。
+    let mut gateways: Vec<String> = Vec::new();
+    for row in wmi.rows(
+        NS_CIMV2,
+        "SELECT NextHop FROM Win32_IP4RouteTable WHERE Destination = '0.0.0.0'",
+    ) {
+        if let Some(hop) = row_str(&row, "NextHop") {
+            if !hop.is_empty() && hop != "0.0.0.0" && !gateways.contains(&hop) {
+                gateways.push(hop);
+            }
+        }
+    }
+    for hop in &gateways {
+        for port in [53, 80] {
+            if let Some(ms) = probe_latency_ms(&format!("{hop}:{port}")) {
+                q.gateway_latency_ms = Some(q.gateway_latency_ms.map_or(ms, |cur| cur.min(ms)));
+                break;
+            }
+        }
+    }
+
+    // 公网参考：不同网络下能通的外网地址不一样，依次试到通为止。
+    for target in [
+        "223.5.5.5:443",
+        "119.29.29.29:443",
+        "8.8.8.8:443",
+        "1.1.1.1:443",
+    ] {
+        if let Some(ms) = probe_latency_ms(target) {
+            q.internet_latency_ms = Some(ms);
+            break;
+        }
+    }
+
+    q.sampled_at = Some(Instant::now());
+    q
+}
+
+/// 建立一次 TCP 连接并返回耗时（毫秒）；失败或超时返回空。
+fn probe_latency_ms(addr: &str) -> Option<f64> {
+    let sock: SocketAddr = addr.parse().ok()?;
+    let start = Instant::now();
+    match TcpStream::connect_timeout(&sock, PROBE_TIMEOUT) {
+        Ok(_) => Some(start.elapsed().as_secs_f64() * 1000.0),
+        Err(_) => None,
+    }
 }
 
 pub fn collect(

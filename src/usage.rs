@@ -5,7 +5,11 @@ use std::collections::HashMap;
 
 use serde::Serialize;
 use sysinfo::{System, Users};
+use windows_sys::Win32::Foundation::CloseHandle;
 use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+use windows_sys::Win32::System::Threading::{
+    GetPriorityClass, GetProcessHandleCount, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 
 use crate::perf::PerfCounters;
 use crate::util::{
@@ -41,6 +45,10 @@ pub struct ProcessBrief {
     pub net_rx_bytes_per_sec: f64,
     /// TCP 应用层上行字节速率（GetPerTcpConnectionEStats，按 PID 汇总）。
     pub net_tx_bytes_per_sec: f64,
+    /// 进程打开的句柄数；持续上涨往往意味着句柄泄漏（界面会越来越卡）。
+    pub handle_count: Option<u32>,
+    /// 优先级类（实时 / 高 / 高于正常 / 正常 / 低于正常 / 低）。
+    pub priority: Option<String>,
     /// 本轮采样到的 TCP 下行/上行字节增量（用于跨快照求速率）。
     #[serde(skip)]
     pub net_rx_delta: u64,
@@ -178,6 +186,41 @@ fn logon_type_name(code: u64) -> &'static str {
     }
 }
 
+/// 优先级类常量的可读名称。
+fn priority_name(class: u32) -> &'static str {
+    match class {
+        0x0000_0100 => "实时",
+        0x0000_0080 => "高",
+        0x0000_8000 => "高于正常",
+        0x0000_0020 => "正常",
+        0x0000_4000 => "低于正常",
+        0x0000_0010 => "低",
+        _ => "未知",
+    }
+}
+
+/// 进程的句柄数与优先级类。
+///
+/// sysinfo 不提供这两个值，所以按 PID 再开一个只读句柄来查；
+/// 进程已退出或权限不足时返回空。
+fn process_handles_and_priority(pid: u32) -> (Option<u32>, Option<u32>) {
+    // SAFETY: 句柄由 OpenProcess 返回，非空即有效，用完立即关闭。
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return (None, None);
+        }
+        let mut handles = 0u32;
+        let handle_count = (GetProcessHandleCount(handle, &mut handles) != 0).then_some(handles);
+        let priority = match GetPriorityClass(handle) {
+            0 => None,
+            class => Some(class),
+        };
+        CloseHandle(handle);
+        (handle_count, priority)
+    }
+}
+
 fn process_brief(
     p: &sysinfo::Process,
     prev: &mut HashMap<u32, (u64, u64)>,
@@ -193,6 +236,7 @@ fn process_brief(
         .unwrap_or((usage.total_read_bytes, usage.total_written_bytes));
     let elapsed = if elapsed > 0.0 { elapsed } else { 1.0 };
     let cores = logical_cores.max(1) as f32;
+    let (handle_count, priority_class) = process_handles_and_priority(p.pid().as_u32());
     ProcessBrief {
         pid: p.pid().as_u32(),
         parent_pid: p.parent().map(|pid| pid.as_u32()),
@@ -219,6 +263,8 @@ fn process_brief(
             .total_written_bytes
             .saturating_sub(prev_written) as f64
             / elapsed,
+        handle_count,
+        priority: priority_class.map(|c| priority_name(c).to_string()),
         ..Default::default()
     }
 }

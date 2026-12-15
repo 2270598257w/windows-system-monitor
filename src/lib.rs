@@ -59,6 +59,7 @@ pub struct Snapshot {
     pub gpus: gpu::GpuList,
     pub disks: disk::DiskInfo,
     pub network: network::NetworkInfo,
+    pub net_quality: network::NetQuality,
     pub thermal: thermal::ThermalInfo,
     pub activation: activation::ActivationInfo,
     pub boot: boot::BootInfo,
@@ -121,6 +122,12 @@ pub struct SysMon {
     static_bundle: StaticBundle,
     /// 接收后台静态采集结果；没有接收器（CLI 单次模式）时同步回退。
     static_rx: Option<std::sync::mpsc::Receiver<StaticBundle>>,
+    /// 接收后台网络质量探测结果（Wi-Fi 信号 / 延迟）。
+    net_quality_rx: Option<std::sync::mpsc::Receiver<network::NetQuality>>,
+    /// 后台最近一次发布的网络质量。
+    net_quality_cache: network::NetQuality,
+    /// CLI 模式没有后台线程：只在第一帧同步探测一次。
+    net_quality_sampled: bool,
     static_at: [Option<Instant>; 4],
     /// 各慢区块上次刷新时间。
     cpu_full_at: Option<Instant>,
@@ -195,6 +202,20 @@ impl SysMon {
         let components = Components::new().map_err(|e| anyhow!("初始化温度组件失败: {e}"))?;
 
         let (static_tx, static_rx) = std::sync::mpsc::channel::<StaticBundle>();
+        // 网络质量（Wi-Fi 信号、网关/公网延迟）会阻塞几百毫秒，同样交给后台线程，
+        // 10 秒一轮；主采集循环只读它最近一次发布的结果。
+        let (nq_tx, nq_rx) = std::sync::mpsc::channel::<network::NetQuality>();
+        if background_static {
+            std::thread::spawn(move || {
+                let mut wmi = Wmi::new();
+                loop {
+                    let _ = nq_tx.send(network::collect_quality(&mut wmi));
+                    // 探测失败产生的告警不往快照里带（10 秒一条会刷屏）。
+                    let _ = wmi.take_warnings();
+                    std::thread::sleep(Duration::from_secs(10));
+                }
+            });
+        }
         if background_static {
             std::thread::spawn(move || {
                 let mut wmi = Wmi::new();
@@ -247,6 +268,9 @@ impl SysMon {
             static_ttl: Duration::from_secs(60),
             static_bundle: StaticBundle::default(),
             static_rx: if background_static { Some(static_rx) } else { None },
+            net_quality_rx: if background_static { Some(nq_rx) } else { None },
+            net_quality_cache: network::NetQuality::default(),
+            net_quality_sampled: false,
             static_at: [None; 4],
             cpu_full_at: None,
             mem_full_at: None,
@@ -700,6 +724,17 @@ impl SysMon {
         warnings.dedup();
         warnings.truncate(40);
 
+        // 网络质量：后台线程发布的结果；CLI 模式没有后台线程，只在第一帧同步探测一次。
+        if let Some(rx) = self.net_quality_rx.as_ref() {
+            for q in rx.try_iter() {
+                self.net_quality_cache = q;
+            }
+        } else if !self.net_quality_sampled {
+            self.net_quality_cache = network::collect_quality(&mut wmi);
+            self.net_quality_sampled = true;
+        }
+        let net_quality = self.net_quality_cache.clone();
+
         let now_local = chrono::Local::now();
         Snapshot {
             collected_at: now_local.format("%Y-%m-%d %H:%M:%S%.3f").to_string(),
@@ -715,6 +750,7 @@ impl SysMon {
             gpus: gpu_list,
             disks: disk_info,
             network: net_info,
+            net_quality,
             thermal: thermal_info,
             activation: bundle.activation,
             boot: boot_info,

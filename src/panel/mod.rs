@@ -212,6 +212,14 @@ struct App {
     cleanup_running: bool,
     last_second: String,
     last_poll: Instant,
+    /// 上一帧的时刻；用来实测这一帧实际隔了多久（目标 50ms）。
+    last_frame_at: Option<Instant>,
+    /// 最近一帧的实际间隔（毫秒，平滑值）。
+    frame_interval_ms: f64,
+    /// 最近一秒内出现过的最长帧间隔（毫秒）：系统真卡的时候它会明显超过 50。
+    frame_interval_peak_ms: f64,
+    /// 峰值统计的起始时刻（每秒清零一次）。
+    frame_peak_since: Instant,
     /// 上一次拖动边条时重建界面的时刻（限制拖动时的重建频率）。
     last_drag_set: Instant,
     frames: u32,
@@ -1978,7 +1986,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                             .map(|v| v.to_string())
                             .unwrap_or_else(|| "-".into());
                         let summary = format!(
-                            "第 {} 帧 {} | CPU {:.1}% | 内存 {:.0}% | GPU {}% | 网络 ↓{:.0} ↑{:.0} B/s | 采集 {:.0} ms | {}",
+                            "第 {} 帧 {} | CPU {:.1}% | 内存 {:.0}% | GPU {}% | 网络 ↓{:.0} ↑{:.0} B/s | 采集 {:.0} ms | 帧间隔 {:.1} ms（峰值 {:.0}）| {}",
                             app.frames,
                             snap.collected_at,
                             snap.cpu.usage_percent,
@@ -1987,6 +1995,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                             snap.network.total_rx_bytes_per_sec,
                             snap.network.total_tx_bytes_per_sec,
                             snap.collect_duration_ms,
+                            app.frame_interval_ms,
+                            app.frame_interval_peak_ms,
                             snap.section_ms
                                 .iter()
                                 .map(|s| format!("{} {:.0}", s.name, s.ms))
@@ -2028,6 +2038,20 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
         }
         WM_TIMER => {
             let mut panel_dirty = false;
+
+            // 实测帧间隔：定时器目标是 50ms，系统一卡它就迟到。
+            // 这是"到底卡不卡"最诚实的证据——指标再好看，只要这个值飙高就是真卡。
+            let now = Instant::now();
+            if let Some(prev) = app.last_frame_at {
+                let dt = now.duration_since(prev).as_secs_f64() * 1000.0;
+                app.frame_interval_ms = app.frame_interval_ms * 0.8 + dt * 0.2;
+                app.frame_interval_peak_ms = app.frame_interval_peak_ms.max(dt);
+            }
+            app.last_frame_at = Some(now);
+            if app.frame_peak_since.elapsed() >= Duration::from_secs(1) {
+                app.frame_peak_since = now;
+                app.frame_interval_peak_ms = 0.0;
+            }
 
             // 音量 / 电池每 200ms 轮询一次
             if app.last_poll.elapsed() >= Duration::from_millis(200) {
@@ -2626,6 +2650,10 @@ pub fn run(mut cfg: PanelConfig, opts: RunOptions<'_>) -> Result<()> {
             cleanup_running: false,
             last_second: String::new(),
             last_poll: Instant::now(),
+            last_frame_at: None,
+            frame_interval_ms: 50.0,
+            frame_interval_peak_ms: 50.0,
+            frame_peak_since: Instant::now(),
             last_drag_set: Instant::now(),
             frames: 0,
             hits_logged: false,

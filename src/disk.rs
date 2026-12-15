@@ -19,10 +19,35 @@ pub struct DiskIo {
     pub write_iops: Option<f64>,
     pub avg_queue_length: Option<f64>,
     pub percent_busy: Option<f64>,
+    /// 平均每次读写的耗时（毫秒）。磁盘"卡不卡"最直接的指标：
+    /// 速率再高，只要这个值大，程序打开文件、启动就会明显顿。
+    pub avg_transfer_ms: Option<f64>,
     pub total_read_bytes: Option<u64>,
     pub total_written_bytes: Option<u64>,
     pub read_ops_total: Option<u64>,
     pub write_ops_total: Option<u64>,
+    /// 本次读取到的原始累计计数器（不输出），供下一次采样做差分。
+    #[serde(skip)]
+    pub raw: DiskRawCounters,
+}
+
+/// 单块物理盘的原始累计计数器（时间类计数器单位为 100ns）。
+#[derive(Debug, Clone, Default)]
+pub struct DiskRawCounters {
+    pub read_bytes: u64,
+    pub write_bytes: u64,
+    pub read_ops: u64,
+    pub write_ops: u64,
+    /// `% Disk Time` 的累计值。
+    pub percent_time: Option<u64>,
+    /// `Avg. Disk sec/Transfer` 的累计耗时。
+    pub avg_sec: Option<u64>,
+    /// `Avg. Disk Queue Length` 的累计值。
+    pub queue: Option<u64>,
+    /// 读写总次数（延迟的分母）。
+    pub transfers: Option<u64>,
+    /// 采样时间戳，与上面几个计数器同一时钟。
+    pub timestamp: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -112,10 +137,10 @@ pub struct DiskInfo {
     pub phys_sampled_at: Option<Instant>,
 }
 
-/// 物理盘性能计数器的原始累计值：磁盘编号 -> (读字节, 写字节, 读次数, 写次数)。
+/// 物理盘性能计数器的原始累计值：磁盘编号 -> 原始计数器。
 #[derive(Debug, Clone, Default)]
 pub struct DiskCounters {
-    pub per_disk: HashMap<usize, (u64, u64, u64, u64)>,
+    pub per_disk: HashMap<usize, DiskRawCounters>,
     /// 读取这些计数器的时间点。
     pub at: Option<Instant>,
 }
@@ -127,15 +152,7 @@ impl DiskInfo {
             let Some(idx) = disk_index_of(p.device_id.as_deref()) else {
                 continue;
             };
-            per_disk.insert(
-                idx,
-                (
-                    p.io.total_read_bytes.unwrap_or(0),
-                    p.io.total_written_bytes.unwrap_or(0),
-                    p.io.read_ops_total.unwrap_or(0),
-                    p.io.write_ops_total.unwrap_or(0),
-                ),
-            );
+            per_disk.insert(idx, p.io.raw.clone());
         }
         DiskCounters {
             per_disk,
@@ -219,7 +236,8 @@ fn update_physical_rates(
     for row in wmi.rows(
         NS_CIMV2,
         "SELECT Name, DiskReadBytesPersec, DiskWriteBytesPersec, DiskReadsPersec, \
-         DiskWritesPersec FROM Win32_PerfRawData_PerfDisk_PhysicalDisk",
+         DiskWritesPersec, PercentDiskTime, AvgDisksecPerTransfer, AvgDiskQueueLength, \
+         DiskTransfersPersec, Timestamp_PerfTime FROM Win32_PerfRawData_PerfDisk_PhysicalDisk",
     ) {
         let Some(name) = row_str(&row, "Name") else {
             continue;
@@ -246,16 +264,57 @@ fn update_physical_rates(
         p.io.read_ops_total = read_ops;
         p.io.write_ops_total = write_ops;
 
+        let now = DiskRawCounters {
+            read_bytes: read_bytes.unwrap_or(0),
+            write_bytes: write_bytes.unwrap_or(0),
+            read_ops: read_ops.unwrap_or(0),
+            write_ops: write_ops.unwrap_or(0),
+            percent_time: row_u64(&row, "PercentDiskTime"),
+            avg_sec: row_u64(&row, "AvgDisksecPerTransfer"),
+            queue: row_u64(&row, "AvgDiskQueueLength"),
+            transfers: row_u64(&row, "DiskTransfersPersec"),
+            timestamp: row_u64(&row, "Timestamp_PerfTime"),
+        };
+
         if let Some(old) = prev.and_then(|c| c.per_disk.get(&idx)) {
-            let rate = |now: Option<u64>, old: u64| -> Option<f64> {
-                now.filter(|n| *n >= old)
-                    .map(|n| (n - old) as f64 / elapsed)
+            let rate = |now: u64, old: u64| -> Option<f64> {
+                (now >= old).then(|| (now - old) as f64 / elapsed)
             };
-            p.io.read_bytes_per_sec = rate(read_bytes, old.0);
-            p.io.write_bytes_per_sec = rate(write_bytes, old.1);
-            p.io.read_iops = rate(read_ops, old.2);
-            p.io.write_iops = rate(write_ops, old.3);
+            p.io.read_bytes_per_sec = rate(now.read_bytes, old.read_bytes);
+            p.io.write_bytes_per_sec = rate(now.write_bytes, old.write_bytes);
+            p.io.read_iops = rate(now.read_ops, old.read_ops);
+            p.io.write_iops = rate(now.write_ops, old.write_ops);
+
+            // 占比类计数器用两次采样的时间戳差作分母，不受定时器抖动影响。
+            let span = match (now.timestamp, old.timestamp) {
+                (Some(t), Some(o)) if t > o => Some(t - o),
+                _ => None,
+            };
+            let delta = |a: Option<u64>, b: Option<u64>| -> Option<u64> {
+                match (a, b) {
+                    (Some(a), Some(b)) if a >= b => Some(a - b),
+                    _ => None,
+                }
+            };
+            if let Some(span) = span {
+                let span = span as f64;
+                p.io.percent_busy = delta(now.percent_time, old.percent_time)
+                    .map(|d| d as f64 * 100.0 / span)
+                    .map(|v| v.min(100.0));
+                p.io.avg_queue_length =
+                    delta(now.queue, old.queue).map(|d| d as f64 / span);
+            }
+            // 每次传输的平均耗时：累计耗时 / 累计次数，100ns → 毫秒。
+            if let (Some(sec), Some(transfers)) = (
+                delta(now.avg_sec, old.avg_sec),
+                delta(now.transfers, old.transfers),
+            ) {
+                if transfers > 0 {
+                    p.io.avg_transfer_ms = Some(sec as f64 / transfers as f64 / 10_000.0);
+                }
+            }
         }
+        p.io.raw = now;
     }
     Some(at)
 }
@@ -343,10 +402,12 @@ pub fn collect(
                 write_iops: None,
                 avg_queue_length: None,
                 percent_busy: None,
+                avg_transfer_ms: None,
                 total_read_bytes: Some(usage.total_read_bytes),
                 total_written_bytes: Some(usage.total_written_bytes),
                 read_ops_total: None,
                 write_ops_total: None,
+                raw: DiskRawCounters::default(),
             },
         });
     }
