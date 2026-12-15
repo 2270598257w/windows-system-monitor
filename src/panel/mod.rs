@@ -1298,11 +1298,13 @@ unsafe fn render_fx_settings(app: &mut App) {
     ];
     const LEVELS: [&str; 3] = ["弱", "中", "强"];
     const SPEEDS: [&str; 3] = ["慢", "中", "快"];
-    let mut lines: Vec<Line> = Vec::with_capacity(12);
-    lines.push(Line::section("音频特效 · 方案"));
+    let mut lines: Vec<Line> = Vec::with_capacity(16);
+    lines.push(Line::section("音频特效 · 方案（可多选叠加）"));
     for (i, name) in NAMES.iter().enumerate() {
-        let mark = if app.cfg.fx_kind == i as u32 {
-            "✓ 当前"
+        let mark = if i == 9 {
+            if app.cfg.fx_mask == 0 { "✓ 当前" } else { "" }
+        } else if app.cfg.fx_mask & (1 << i) != 0 {
+            "✓ 启用"
         } else {
             ""
         };
@@ -1410,10 +1412,17 @@ unsafe fn handle_action(app: *mut App, action: Action) {
             }
         }
         Action::FxSelect(kind) => {
-            (*app).cfg.fx_kind = kind.min(9);
+            // 9 = 全部关闭；其余为开关切换（可多选叠加）。
+            if kind >= 9 {
+                (*app).cfg.fx_mask = 0;
+                (*app).cfg.fx_kind = 9;
+            } else {
+                (*app).cfg.fx_mask ^= 1 << kind;
+                (*app).cfg.fx_kind = if (*app).cfg.fx_mask == 0 { 9 } else { kind };
+            }
             (*app).cfg.sanitize();
             (*app).cfg.save();
-            log_line(&mut *app, &format!("特效方案切换为 {kind}"));
+            log_line(&mut *app, &format!("特效开关位图 = {:010b}", (*app).cfg.fx_mask));
             render_fx_settings(&mut *app);
         }
         Action::FxIntensity => {
@@ -1988,13 +1997,13 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             app.spectrum.stop_if_idle(level);
             let bands = app.spectrum.bands();
             let bands_ref = bands.as_ref().map(|b| &b[..]);
-            // 特效方案：0 = 边缘极光光带，1~4 = 桌面特效层，5 = 关闭。
-            app.fx.kind = app.cfg.fx_kind;
+            // 特效方案：位图 bit i = 方案 i 启用，可多选叠加；bit 0 是边缘极光光带。
+            app.fx.mask = app.cfg.fx_mask;
             app.fx.intensity = app.cfg.fx_intensity;
             app.fx.speed = app.cfg.fx_speed;
             app.fx.render(app.level, bands_ref, 0.05);
             if let Some(glow) = app.glow.as_mut() {
-                if app.cfg.fx_kind == 0 {
+                if app.cfg.fx_mask & 1 != 0 {
                     glow.update(app.level, bands_ref);
                 } else {
                     glow.hide();
@@ -2444,7 +2453,7 @@ pub fn run(mut cfg: PanelConfig, opts: RunOptions<'_>) -> Result<()> {
         // 屏幕边缘光带：先于黑幕创建，调光时黑幕盖在它上面，光带跟着屏幕一起变暗。
         let glow = Some(glow::Glow::new(&work, cfg.bar_rgb()));
         // 桌面特效层（底部正中）与它的设置界面。
-        let fx = fx::Fx::new(&work, cfg.fx_kind, cfg.fx_intensity, cfg.fx_speed);
+        let fx = fx::Fx::new(&work, cfg.fx_mask, cfg.fx_intensity, cfg.fx_speed);
         let fx_win = create_window(
             WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
             0,

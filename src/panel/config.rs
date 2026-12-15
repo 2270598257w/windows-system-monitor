@@ -48,9 +48,11 @@ pub struct PanelConfig {
     pub visible: bool,
     /// 可选：用户显式指定的 LibreHardwareMonitor.exe 路径。
     pub lhm_path: Option<String>,
-    /// 音频特效方案：0=极光光带 1=频谱柱 2=声波曲线 3=粒子流 4=脉冲环
-    /// 5=星空闪烁 6=液态波纹 7=极光幕布 8=律动方阵 9=关闭
+    /// 音频特效方案（旧字段；fx_mask 为 0 时按它推导）：0=极光光带 1=频谱柱 2=声波曲线
+    /// 3=粒子流 4=脉冲环 5=星空闪烁 6=液态波纹 7=极光幕布 8=律动方阵 9=关闭
     pub fx_kind: u32,
+    /// 特效开关位图：bit i = 方案 i 是否启用。可以多选叠加，0 表示全部关闭。
+    pub fx_mask: u32,
     /// 特效强度档位：0=弱 1=中 2=强
     pub fx_intensity: u32,
     /// 特效速度档位：0=慢 1=中 2=快
@@ -78,6 +80,7 @@ impl Default for PanelConfig {
             visible: true,
             lhm_path: None,
             fx_kind: 1,
+            fx_mask: 0b10,
             fx_intensity: 1,
             fx_speed: 1,
         }
@@ -118,6 +121,10 @@ impl PanelConfig {
             let text = text.trim_start_matches('\u{feff}');
             if let Ok(saved) = serde_json::from_str::<PanelConfig>(text) {
                 cfg = saved;
+                // 旧配置只有 fx_kind：按它推导出位图。
+                if cfg.fx_mask == 0 && cfg.fx_kind != 9 {
+                    cfg.fx_mask = 1 << cfg.fx_kind.min(8);
+                }
             }
         }
         cfg.sanitize();
@@ -145,6 +152,7 @@ impl PanelConfig {
         self.vol_hit_width = self.vol_hit_width.clamp(self.vol_hover_width, 128);
         self.battery_thickness = self.battery_thickness.clamp(1, 32);
         self.fx_kind = self.fx_kind.min(9);
+        self.fx_mask &= 0x3FF;
         self.fx_intensity = self.fx_intensity.min(2);
         self.fx_speed = self.fx_speed.min(2);
     }

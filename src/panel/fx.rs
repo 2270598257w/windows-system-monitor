@@ -187,8 +187,9 @@ struct Ring {
 /// 桌面特效控制器。
 pub struct Fx {
     surface: Option<Surface>,
-    /// 0=极光光带（由 glow.rs 负责） 1=频谱柱 2=声波曲线 3=粒子流 4=脉冲环 5=关闭
-    pub kind: u32,
+    /// 特效开关位图：bit i = 方案 i 启用（bit 0 的极光光带由 glow.rs 负责）。
+    /// 可以多选叠加；1~8 全部为 0 时不渲染。
+    pub mask: u32,
     pub intensity: u32,
     pub speed: u32,
     particles: Vec<Particle>,
@@ -467,7 +468,7 @@ fn draw_matrix(s: &mut Surface, level: f32, bands: Option<&[f32]>, gain: f32, ph
 
 impl Fx {
     /// 在工作区底部正中创建特效层（不创建窗口时返回空控制器）。
-    pub unsafe fn new(work: &RECT, kind: u32, intensity: u32, speed: u32) -> Self {
+    pub unsafe fn new(work: &RECT, mask: u32, intensity: u32, speed: u32) -> Self {
         let class = wide_nul(CLASS);
         let mut wc: WNDCLASSEXW = std::mem::zeroed();
         wc.cbSize = size_of::<WNDCLASSEXW>() as u32;
@@ -511,7 +512,7 @@ impl Fx {
         };
         Self {
             surface,
-            kind,
+            mask,
             intensity,
             speed,
             particles: Vec::new(),
@@ -523,12 +524,14 @@ impl Fx {
     }
 
     /// 每帧调用：没有声音时直接隐藏，不渲染。
+    /// 多种方案同时启用时依次叠加绘制（加色混合）。
     pub unsafe fn render(&mut self, level: f32, bands: Option<&[f32]>, dt: f32) {
-        let kind = self.kind;
+        let mask = self.mask;
         let Some(surface) = self.surface.as_mut() else {
             return;
         };
-        if kind == 0 || kind == 9 || level < 0.012 {
+        // bit 0 是边缘极光光带（glow.rs），这里只管 1~8 的桌面特效。
+        if mask & 0x1FE == 0 || level < 0.012 {
             surface.hide();
             return;
         }
@@ -537,33 +540,38 @@ impl Fx {
         self.phase += dt * speed * 1.5;
         let phase = self.phase;
         surface.clear();
-        match kind {
-            1 => draw_bars(surface, level, bands, gain),
-            2 => draw_wave(surface, level, bands, gain, phase),
-            3 => draw_particles(
-                surface,
-                level,
-                gain,
-                speed,
-                dt,
-                &mut self.particles,
-                &mut self.seed,
-            ),
-            4 => draw_rings(
-                surface,
-                level,
-                gain,
-                speed,
-                dt,
-                &mut self.rings,
-                &mut self.last_level,
-                &mut self.seed,
-            ),
-            5 => draw_starry(surface, level, bands, gain, phase),
-            6 => draw_ripple(surface, level, bands, gain, phase),
-            7 => draw_curtain(surface, level, bands, gain, phase),
-            8 => draw_matrix(surface, level, bands, gain, phase),
-            _ => {}
+        for kind in 1..=8u32 {
+            if mask & (1 << kind) == 0 {
+                continue;
+            }
+            match kind {
+                1 => draw_bars(surface, level, bands, gain),
+                2 => draw_wave(surface, level, bands, gain, phase),
+                3 => draw_particles(
+                    surface,
+                    level,
+                    gain,
+                    speed,
+                    dt,
+                    &mut self.particles,
+                    &mut self.seed,
+                ),
+                4 => draw_rings(
+                    surface,
+                    level,
+                    gain,
+                    speed,
+                    dt,
+                    &mut self.rings,
+                    &mut self.last_level,
+                    &mut self.seed,
+                ),
+                5 => draw_starry(surface, level, bands, gain, phase),
+                6 => draw_ripple(surface, level, bands, gain, phase),
+                7 => draw_curtain(surface, level, bands, gain, phase),
+                8 => draw_matrix(surface, level, bands, gain, phase),
+                _ => {}
+            }
         }
         surface.present();
     }
