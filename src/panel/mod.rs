@@ -25,6 +25,7 @@ pub mod peaks;
 pub mod power;
 pub mod render;
 pub mod spectrum;
+pub mod workshop;
 
 use std::collections::HashSet;
 use std::fs::File;
@@ -234,6 +235,8 @@ struct App {
     spectrum: spectrum::Spectrum,
     /// 桌面特效层（屏幕底部正中的频谱柱 / 曲线 / 粒子 / 脉冲环）。
     fx: fx::Fx,
+    /// 桌面车间层：把系统卡顿画成一条流水线。
+    workshop: workshop::Workshop,
     /// 特效设置界面：独立窗口 + 位图 + 命中区。
     fx_win: HWND,
     fx_layer: Option<Layer>,
@@ -2091,6 +2094,18 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                 app.fx.sizes[i] = *p;
             }
             app.fx.render(app.level, bands_ref, 0.05);
+            // 桌面车间：把系统卡顿画成流水线；没有快照或已关闭时隐藏。
+            let interval = app.frame_interval_ms;
+            if app.cfg.workshop {
+                if let Some(snap) = app.snapshot.take() {
+                    app.workshop.render(&snap, interval, 0.05);
+                    app.snapshot = Some(snap);
+                } else {
+                    app.workshop.hide();
+                }
+            } else {
+                app.workshop.hide();
+            }
             if let Some(glow) = app.glow.as_mut() {
                 if app.cfg.fx_mask & 1 != 0 {
                     glow.update(app.level, bands_ref);
@@ -2543,6 +2558,7 @@ pub fn run(mut cfg: PanelConfig, opts: RunOptions<'_>) -> Result<()> {
         let glow = Some(glow::Glow::new(&work, cfg.bar_rgb()));
         // 桌面特效层（底部正中）与它的设置界面。
         let fx = fx::Fx::new(&work, cfg.fx_mask, cfg.fx_intensity, cfg.fx_speed);
+        let workshop = workshop::Workshop::new(&work, panel_x, panel_w);
         let fx_win = create_window(
             WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
             0,
@@ -2662,6 +2678,7 @@ pub fn run(mut cfg: PanelConfig, opts: RunOptions<'_>) -> Result<()> {
             glow,
             spectrum: spectrum::Spectrum::new(),
             fx,
+            workshop,
             fx_win,
             fx_layer,
             fx_layout: render::Layout::default(),

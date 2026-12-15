@@ -36,21 +36,21 @@ const MAX_PARTICLES: usize = 420;
 const MAX_RINGS: usize = 10;
 
 /// 特效层：32bpp 预乘 ARGB 缓冲 + 一次 `UpdateLayeredWindow` 提交。
-struct Surface {
-    hwnd: HWND,
+pub(super) struct Surface {
+    pub(super) hwnd: HWND,
     dc: HDC,
     bmp: HBITMAP,
     old: HGDIOBJ,
     bits: *mut u32,
-    w: i32,
-    h: i32,
-    x: i32,
-    y: i32,
-    shown: bool,
+    pub(super) w: i32,
+    pub(super) h: i32,
+    pub(super) x: i32,
+    pub(super) y: i32,
+    pub(super) shown: bool,
 }
 
 impl Surface {
-    unsafe fn new(hwnd: HWND, x: i32, y: i32, w: i32, h: i32) -> Option<Self> {
+    pub(super) unsafe fn new(hwnd: HWND, x: i32, y: i32, w: i32, h: i32) -> Option<Self> {
         let screen = GetDC(null_mut());
         let dc = CreateCompatibleDC(screen);
         ReleaseDC(null_mut(), screen);
@@ -85,30 +85,16 @@ impl Surface {
         })
     }
 
-    fn clear(&mut self) {
+    pub(super) fn clear(&mut self) {
         unsafe { std::ptr::write_bytes(self.bits, 0, (self.w * self.h) as usize) }
     }
 
-    /// 加色混合一块矩形（预乘 ARGB，亮度与透明度一起累加并饱和）。
-    ///
-    /// 积木的「位置」与「尺寸」统一在这里做仿射变换：绘制函数只管按自己的
-    /// 画法输出，尺寸围绕基线缩放、位置决定基线落在特效层的哪一条水平线上。
-    fn rect(&mut self, x: i32, y: i32, w: i32, h: i32, c: (u8, u8, u8), a: f32) {
+    /// 加色混合一块矩形（预乘 ARGB，亮度与透明度一起累加并饱和），不做任何变换。
+    pub(super) fn rect_raw(&mut self, x: i32, y: i32, w: i32, h: i32, c: (u8, u8, u8), a: f32) {
         let a = a.clamp(0.0, 1.0);
         if a <= 0.004 || w <= 0 || h <= 0 {
             return;
         }
-        let k = [0.6f32, 1.0, 1.4][SIZE.load(Ordering::Relaxed).min(2) as usize];
-        let base = match PLACE.load(Ordering::Relaxed) {
-            1 => self.h as f32 * 0.55,
-            2 => self.h as f32 * 0.15,
-            _ => self.h as f32,
-        };
-        let cx = self.w as f32 / 2.0;
-        let x = (cx - (cx - x as f32) * k).floor() as i32;
-        let y = (base - (self.h as f32 - y as f32) * k).floor() as i32;
-        let w = (w as f32 * k).round().max(1.0) as i32;
-        let h = (h as f32 * k).round().max(1.0) as i32;
         let x0 = x.max(0);
         let y0 = y.max(0);
         let x1 = (x + w).min(self.w);
@@ -134,7 +120,26 @@ impl Surface {
         }
     }
 
-    unsafe fn present(&mut self) {
+    /// 加色混合一块矩形（预乘 ARGB，亮度与透明度一起累加并饱和）。
+    ///
+    /// 积木的「位置」与「尺寸」统一在这里做仿射变换：绘制函数只管按自己的
+    /// 画法输出，尺寸围绕基线缩放、位置决定基线落在特效层的哪一条水平线上。
+    fn rect(&mut self, x: i32, y: i32, w: i32, h: i32, c: (u8, u8, u8), a: f32) {
+        let k = [0.6f32, 1.0, 1.4][SIZE.load(Ordering::Relaxed).min(2) as usize];
+        let base = match PLACE.load(Ordering::Relaxed) {
+            1 => self.h as f32 * 0.55,
+            2 => self.h as f32 * 0.15,
+            _ => self.h as f32,
+        };
+        let cx = self.w as f32 / 2.0;
+        let x = (cx - (cx - x as f32) * k).floor() as i32;
+        let y = (base - (self.h as f32 - y as f32) * k).floor() as i32;
+        let w = (w as f32 * k).round().max(1.0) as i32;
+        let h = (h as f32 * k).round().max(1.0) as i32;
+        self.rect_raw(x, y, w, h, c, a);
+    }
+
+    pub(super) unsafe fn present(&mut self) {
         let dst = POINT { x: self.x, y: self.y };
         let size = SIZE {
             cx: self.w,
@@ -164,7 +169,7 @@ impl Surface {
         }
     }
 
-    unsafe fn hide(&mut self) {
+    pub(super) unsafe fn hide(&mut self) {
         if self.shown {
             ShowWindow(self.hwnd, SW_HIDE);
             self.shown = false;
