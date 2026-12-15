@@ -35,7 +35,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    CloseHandle, HWND, LPARAM, LRESULT, LocalFree, POINT, RECT, WPARAM,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
@@ -61,9 +61,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetMessageW, GetForegroundWindow, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
     GetWindowThreadProcessId, HC_ACTION, HHOOK, HWND_BOTTOM, HWND_TOP, HWND_TOPMOST,
     IDC_ARROW, IDC_HAND, IDI_APPLICATION, IDYES, IsIconic, IsWindowVisible, LoadCursorW, LoadIconW,
-    MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_TOPMOST, MB_YESNO, MF_SEPARATOR, MF_STRING, MSG,
-    MSLLHOOKSTRUCT, PM_REMOVE, PeekMessageW, MessageBoxW, PostMessageW, PostQuitMessage,
-    RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA, SetLayeredWindowAttributes,
+    MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_TOPMOST, MB_YESNO, MF_CHECKED, MF_SEPARATOR,
+    MF_STRING, MSG, MSLLHOOKSTRUCT, PM_REMOVE, PeekMessageW, MessageBoxW, PostMessageW,
+    PostQuitMessage, RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA,
+    SetLayeredWindowAttributes,
     SetWindowsHookExW, SystemParametersInfoW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW, SetCursor, SetForegroundWindow, SetTimer,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
@@ -123,6 +124,7 @@ const CMD_INTERVAL_1S: usize = 130;
 const CMD_INTERVAL_2S: usize = 131;
 const CMD_INTERVAL_5S: usize = 132;
 const CMD_LHM: usize = 140;
+const CMD_ELEVATE: usize = 150;
 const CMD_EXIT: usize = 199;
 
 /// 启动参数。
@@ -210,6 +212,10 @@ struct App {
     last_drag_set: Instant,
     frames: u32,
     hits_logged: bool,
+    /// 上一次左键按下的时刻与位置（面板自己判断双击，不依赖 WM_LBUTTONDBLCLK）。
+    last_click: Option<(Instant, i32, i32)>,
+    /// 上一次双击动作真正触发的时刻（防止系统补发的 DBLCLK 再触发一次）。
+    last_dbl_trigger: Option<Instant>,
     log: Option<File>,
     dump: Option<String>,
     dumped: bool,
@@ -879,6 +885,22 @@ fn hit_test(app: &App, x: i32, y: i32) -> Option<Action> {
         .map(|h| h.action.clone())
 }
 
+/// 动作的短名字：写进日志，排查"点了没反应"时一眼能看出命中了什么。
+fn action_name(a: Option<&Action>) -> &'static str {
+    match a {
+        None => "无",
+        Some(Action::Shutdown) => "关机",
+        Some(Action::Sleep) => "睡眠",
+        Some(Action::MonitorOff) => "关屏",
+        Some(Action::Cleanup) => "清理",
+        Some(Action::OpenDisk(_)) => "打开磁盘",
+        Some(Action::OpenProcManager { .. }) => "打开资源管理器",
+        Some(Action::ForceKill { .. }) => "强制关闭",
+        Some(Action::Elevate) => "提权",
+        Some(Action::PowerPlan) => "电源计划",
+    }
+}
+
 /// 找到 Argus 的主窗口。Argus 关闭到托盘时窗口可能只是隐藏（仍保留正常尺寸），
 /// 因此不能只按“可见 + 标题包含 Argus”查找；优先在 Argus 进程中找面积足够大的顶层窗口。
 unsafe fn find_argus_window() -> Option<HWND> {
@@ -1019,6 +1041,221 @@ unsafe fn open_proc_manager(app: *mut App, pid: u32, name: &str) {
     );
 }
 
+/// 一键提权：当前进程退出，改用更高权限重新拉起自己。
+///
+/// - 普通用户：ShellExecute `runas` 弹 UAC，用户用鼠标点"是"后新进程以管理员启动，
+///   新进程启动时按既有逻辑自动继续升到 SYSTEM；
+/// - 已是管理员：直接复制交互会话 winlogon 的 SYSTEM 令牌，失败则退到计划任务方案。
+///
+/// 提权完成后，鼠标钩子、键盘与进程管理等所有操作都跑在系统最高权限下。
+unsafe fn elevate_self(app: *mut App) {
+    if (*app).system {
+        info_box("权限", "面板已经以 SYSTEM（系统最高权限）运行。");
+        return;
+    }
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    args.retain(|a| a != "--no-elevate" && a != "--no-system" && a != "--system");
+    let result = if (*app).elevated {
+        args.push("--system".to_string());
+        match power::relaunch_as_system(&args) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                log_line(&mut *app, &format!("令牌提权失败，改用计划任务：{e}"));
+                power::relaunch_as_system_task(&args)
+            }
+        }
+    } else {
+        power::relaunch_elevated(&args)
+    };
+    match result {
+        Ok(()) => {
+            log_line(&mut *app, "已请求提权：正在以更高权限重新启动面板");
+            // 新实例启动后会结束旧实例；这里主动退出，避免两个面板并存。
+            PostQuitMessage(0);
+        }
+        Err(e) => {
+            log_line(&mut *app, &format!("提权失败：{e}"));
+            info_box("提权失败", &e);
+        }
+    }
+}
+
+/// 一个电源方案（GUID + 友好名 + 是否当前生效）。
+struct PowerScheme {
+    guid: windows_sys::core::GUID,
+    name: String,
+    active: bool,
+}
+
+fn guid_eq(a: &windows_sys::core::GUID, b: &windows_sys::core::GUID) -> bool {
+    a.data1 == b.data1 && a.data2 == b.data2 && a.data3 == b.data3 && a.data4 == b.data4
+}
+
+/// 枚举本机所有电源方案。走 powrprof API 而不是 `powercfg /list`：
+/// 后者输出是控制台代码页（中文系统是 GBK），解析中文名会乱码。
+/// 出错时把错误码带出来，方便定位。
+fn list_power_schemes() -> Result<Vec<PowerScheme>, String> {
+    use windows_sys::Win32::System::Power::{ACCESS_SCHEME, PowerEnumerate, PowerGetActiveScheme};
+    let mut out = Vec::new();
+    unsafe {
+        let mut active: *mut windows_sys::core::GUID = null_mut();
+        let active_err = PowerGetActiveScheme(null_mut(), &mut active);
+        let active_guid = if active_err == 0 && !active.is_null() {
+            let g = *active;
+            LocalFree(active as _);
+            Some(g)
+        } else {
+            None
+        };
+        let mut index = 0u32;
+        loop {
+            let mut guid: windows_sys::core::GUID = std::mem::zeroed();
+            let mut size = size_of::<windows_sys::core::GUID>() as u32;
+            let err = PowerEnumerate(
+                null_mut(),
+                null(),
+                null(),
+                ACCESS_SCHEME,
+                index,
+                &mut guid as *mut _ as *mut u8,
+                &mut size,
+            );
+            // ERROR_NO_MORE_ITEMS(259) 是正常的结束标志；其它错误要报出来。
+            if err != 0 {
+                if err != 259 {
+                    return Err(format!(
+                        "PowerEnumerate 第 {index} 项失败，错误码 {err}（当前方案错误码 {active_err}）"
+                    ));
+                }
+                break;
+            }
+            index += 1;
+            let name = read_scheme_name(&guid);
+            let active = active_guid.as_ref().map(|a| guid_eq(a, &guid)).unwrap_or(false);
+            out.push(PowerScheme { guid, name, active });
+        }
+    }
+    Ok(out)
+}
+
+/// 读方案的中文友好名（UTF-16）。
+fn read_scheme_name(guid: &windows_sys::core::GUID) -> String {
+    use windows_sys::Win32::System::Power::PowerReadFriendlyName;
+    unsafe {
+        let mut size = 0u32;
+        PowerReadFriendlyName(null_mut(), guid, null(), null(), null_mut(), &mut size);
+        if size == 0 {
+            return String::new();
+        }
+        let mut buf = vec![0u8; size as usize];
+        if PowerReadFriendlyName(null_mut(), guid, null(), null(), buf.as_mut_ptr(), &mut size)
+            != 0
+        {
+            return String::new();
+        }
+        let u16s: Vec<u16> = buf
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let end = u16s.iter().position(|c| *c == 0).unwrap_or(u16s.len());
+        String::from_utf16_lossy(&u16s[..end])
+    }
+}
+
+fn set_active_scheme(guid: &windows_sys::core::GUID) -> Result<(), String> {
+    use windows_sys::Win32::System::Power::PowerSetActiveScheme;
+    let err = unsafe { PowerSetActiveScheme(null_mut(), guid) };
+    if err != 0 {
+        return Err(format!("PowerSetActiveScheme 失败，错误码 {err}"));
+    }
+    Ok(())
+}
+
+/// 复制出 Windows 内置隐藏的「卓越性能」方案。
+fn duplicate_ultimate_scheme() -> Result<(), String> {
+    use windows_sys::Win32::System::Power::PowerDuplicateScheme;
+    let src = windows_sys::core::GUID {
+        data1: 0xe9a4_2b02,
+        data2: 0xd5df,
+        data3: 0x448d,
+        data4: [0xaa, 0x00, 0x03, 0xf1, 0x47, 0x49, 0xeb, 0x61],
+    };
+    let mut dst: *mut windows_sys::core::GUID = null_mut();
+    let err = unsafe { PowerDuplicateScheme(null_mut(), &src, &mut dst) };
+    if err != 0 {
+        return Err(format!("创建方案失败，错误码 {err}"));
+    }
+    if !dst.is_null() {
+        unsafe { LocalFree(dst as _) };
+    }
+    Ok(())
+}
+
+/// 电源计划行：弹出方案列表，点哪项就切到哪项。
+unsafe fn show_power_menu(app: *mut App, owner: HWND) {
+    let schemes = match list_power_schemes() {
+        Ok(list) if !list.is_empty() => list,
+        Ok(_) => {
+            log_line(&mut *app, "电源计划枚举结果为空");
+            info_box("电源计划", "没有读到任何电源方案。");
+            return;
+        }
+        Err(e) => {
+            log_line(&mut *app, &format!("电源计划枚举失败：{e}"));
+            info_box("电源计划", &e);
+            return;
+        }
+    };
+    let menu = CreatePopupMenu();
+    for (i, s) in schemes.iter().enumerate() {
+        let text = wide_nul(&s.name);
+        let flags = if s.active {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING
+        };
+        AppendMenuW(menu, flags, 1000 + i, text.as_ptr());
+    }
+    AppendMenuW(menu, MF_SEPARATOR, 0, null());
+    let extra = wide_nul("添加「卓越性能」方案");
+    AppendMenuW(menu, MF_STRING, 2000, extra.as_ptr());
+
+    let mut pt = POINT { x: 0, y: 0 };
+    GetCursorPos(&mut pt);
+    SetForegroundWindow(owner);
+    let cmd = TrackPopupMenu(
+        menu,
+        TPM_RETURNCMD | TPM_RIGHTBUTTON,
+        pt.x,
+        pt.y,
+        0,
+        owner,
+        null(),
+    );
+    DestroyMenu(menu);
+
+    if cmd >= 1000 && cmd < 1000 + schemes.len() as i32 {
+        let s = &schemes[(cmd - 1000) as usize];
+        match set_active_scheme(&s.guid) {
+            Ok(()) => log_line(&mut *app, &format!("已切换电源计划：{}", s.name)),
+            Err(e) => {
+                log_line(&mut *app, &format!("切换电源计划失败：{e}"));
+                info_box("切换电源计划失败", &e);
+            }
+        }
+    } else if cmd == 2000 {
+        match duplicate_ultimate_scheme() {
+            Ok(()) => {
+                log_line(&mut *app, "已添加「卓越性能」电源方案");
+                info_box("电源计划", "已添加「卓越性能」方案，再点一次电源计划即可选择。");
+            }
+            Err(e) => info_box("添加方案失败", &e),
+        }
+    }
+    // 方案名由采集线程读注册表，下一次刷新自动更新；这里先重画一次。
+    render_panel(&mut *app);
+}
+
 unsafe fn handle_action(app: *mut App, action: Action) {
     match action {
         Action::Shutdown => {
@@ -1054,6 +1291,8 @@ unsafe fn handle_action(app: *mut App, action: Action) {
             }
         },
         Action::OpenProcManager { pid, name } => open_proc_manager(app, pid, &name),
+        Action::Elevate => elevate_self(app),
+        Action::PowerPlan => show_power_menu(app, (*app).panel),
         Action::ForceKill {
             pid,
             name,
@@ -1236,7 +1475,7 @@ unsafe fn run_cleanup_inner(app: *mut App) {
 
 unsafe fn show_menu(app: *mut App, owner: HWND) {
     let menu = CreatePopupMenu();
-    let items: [(usize, &str); 21] = [
+    let items: [(usize, &str); 22] = [
         (CMD_TOGGLE, if (*app).cfg.visible { "隐藏面板" } else { "显示面板" }),
         (0, ""),
         (CMD_FONT_UP, "字体放大"),
@@ -1257,6 +1496,7 @@ unsafe fn show_menu(app: *mut App, owner: HWND) {
         (CMD_INTERVAL_2S, "刷新间隔：2 秒"),
         (CMD_INTERVAL_5S, "刷新间隔：5 秒"),
         (CMD_LHM, "传感器：选择 LibreHardwareMonitor…"),
+        (CMD_ELEVATE, "权限：一键提权到 SYSTEM"),
         (CMD_EXIT, "退出"),
     ];
     for (id, text) in items {
@@ -1357,6 +1597,10 @@ unsafe fn handle_command(app: *mut App, cmd: usize) {
                     Err(e) => info_box("传感器启动失败", &e),
                 }
             }
+        }
+        CMD_ELEVATE => {
+            elevate_self(app);
+            return;
         }
         CMD_EXIT => {
             PostQuitMessage(0);
@@ -1664,11 +1908,33 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                 let x = (l & 0xFFFF) as i16 as i32;
                 let y = ((l >> 16) & 0xFFFF) as i16 as i32;
                 let hit = hit_test(app, x, y);
+                log_line(app, &format!("左键按下 ({x},{y}) → {}", action_name(hit.as_ref())));
                 match hit {
-                    // 单击只执行明确标注为"单击"的动作（电源、清理、强制关闭）；
-                    // 打开磁盘 / 资源管理器是双击动作，单击不能触发，否则双击会连续执行两次。
-                    Some(Action::OpenDisk(_)) | Some(Action::OpenProcManager { .. }) | None => {}
-                    Some(other) => handle_action(app_ptr, other),
+                    // 打开磁盘 / 资源管理器是双击动作：自己按"时间 + 位置"判断双击，
+                    // 不依赖 WM_LBUTTONDBLCLK —— 分层 + NOACTIVATE 窗口下它不一定送达。
+                    Some(Action::OpenDisk(_)) | Some(Action::OpenProcManager { .. }) => {
+                        let now = Instant::now();
+                        let double = app.last_click.is_some_and(|(t, lx, ly)| {
+                            now.duration_since(t) <= Duration::from_millis(500)
+                                && (x - lx).abs() <= 4
+                                && (y - ly).abs() <= 4
+                        });
+                        if double {
+                            app.last_click = None;
+                            app.last_dbl_trigger = Some(now);
+                            if let Some(action) = hit {
+                                handle_action(app_ptr, action);
+                            }
+                        } else {
+                            app.last_click = Some((now, x, y));
+                        }
+                    }
+                    None => {}
+                    // 单击动作（电源、清理、强制关闭、权限、电源计划）立即执行。
+                    Some(other) => {
+                        app.last_click = None;
+                        handle_action(app_ptr, other);
+                    }
                 }
             }
             0
@@ -1677,12 +1943,25 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             if hwnd == app.panel {
                 let x = (l & 0xFFFF) as i16 as i32;
                 let y = ((l >> 16) & 0xFFFF) as i16 as i32;
-                match hit_test(app, x, y) {
-                    Some(Action::OpenDisk(path)) => handle_action(app_ptr, Action::OpenDisk(path)),
-                    Some(Action::OpenProcManager { pid, name }) => {
-                        open_proc_manager(app_ptr, pid, &name)
+                let hit = hit_test(app, x, y);
+                log_line(app, &format!("系统双击 ({x},{y}) → {}", action_name(hit.as_ref())));
+                // 面板自己已经判过双击并触发过的话，这里不再重复触发。
+                let now = Instant::now();
+                let recent = app
+                    .last_dbl_trigger
+                    .is_some_and(|t| now.duration_since(t) <= Duration::from_millis(600));
+                if !recent {
+                    match hit {
+                        Some(Action::OpenDisk(path)) => {
+                            app.last_dbl_trigger = Some(now);
+                            handle_action(app_ptr, Action::OpenDisk(path));
+                        }
+                        Some(Action::OpenProcManager { pid, name }) => {
+                            app.last_dbl_trigger = Some(now);
+                            open_proc_manager(app_ptr, pid, &name);
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
             }
             0
@@ -1694,7 +1973,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
         }
         WM_RBUTTONUP => {
             if hwnd == app.panel {
-                show_menu(app_ptr, hwnd);
+                let x = (l & 0xFFFF) as i16 as i32;
+                let y = ((l >> 16) & 0xFFFF) as i16 as i32;
+                // 权限行右键 = 一键提权；其余位置照旧弹右键菜单。
+                if let Some(Action::Elevate) = hit_test(app, x, y) {
+                    handle_action(app_ptr, Action::Elevate);
+                } else {
+                    show_menu(app_ptr, hwnd);
+                }
             }
             0
         }
@@ -2081,6 +2367,8 @@ pub fn run(mut cfg: PanelConfig, opts: RunOptions<'_>) -> Result<()> {
             last_drag_set: Instant::now(),
             frames: 0,
             hits_logged: false,
+            last_click: None,
+            last_dbl_trigger: None,
             log,
             dump: opts.dump.map(|p| p.to_string()),
             dumped: false,

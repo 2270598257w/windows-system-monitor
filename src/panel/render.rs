@@ -1031,7 +1031,10 @@ pub struct Layout {
     pub proc_area: Option<(i32, i32, i32, i32)>,
 }
 
-/// 实体方块波形：每一列由若干实心小方块自底向上堆叠，高度 = 采样值 / 上限。
+/// 无极波形：逐像素列填充，列与列之间不留缝，高度精确到 1 像素。
+///
+/// 最右列是最新采样，向左每 `w / WAVE_COLUMNS` 像素退一个采样，相邻采样之间线性插值，
+/// 所以轮廓是连续起伏的曲线，不再是"一格一格"的方块。
 /// `thresholds` 为 false 时不画 40% / 70% 刻度（三档自适应量程的速度波形不需要）。
 #[allow(clippy::too_many_arguments)]
 fn draw_wave(
@@ -1048,36 +1051,47 @@ fn draw_wave(
         return;
     }
     draw_track(layer, x, y, w, h);
-    let n = series.len();
-    if n == 0 || peak <= 0.0 {
+    if series.is_empty() || peak <= 0.0 {
         return;
     }
-    let step = (w as f32 / WAVE_COLUMNS as f32).floor().max(2.0) as i32;
-    let col_w = (step - 1).max(1);
-    let block_h = 3;
-    let gap_y = 1;
-    for (i, v) in series.iter().enumerate() {
-        let ratio = (v / peak).clamp(0.0, 1.0);
+    let bottom = y + h;
+    for px in x..x + w {
+        let Some(ratio) = wave_ratio_at(series, peak, (x + w - 1 - px) as f32, w) else {
+            continue;
+        };
         let fill = (h as f32 * ratio).round() as i32;
         if fill <= 0 {
             continue;
         }
-        let cx = x + w - ((n - i) as i32) * step;
-        if cx + col_w <= x || cx >= x + w {
-            continue;
-        }
-        let bottom = y + h;
-        let top_limit = (bottom - fill).max(y);
-        let mut by = bottom;
-        while by > top_limit {
-            let top = (by - block_h).max(top_limit);
-            layer.rect_bar(cx, top, col_w, by - top, 235);
-            by = top - gap_y;
-        }
+        let top = (bottom - fill).max(y);
+        layer.rect_bar(px, top, 1, bottom - top, 235);
+        // 顶边再提亮一像素：轮廓线清晰，数值变化一眼可辨。
+        layer.rect_bar(px, top, 1, 1, 255);
     }
     if thresholds {
         draw_thresholds(layer, x, y, w, h, false);
     }
+}
+
+/// 某个像素列对应的波形占比（0~1）。
+///
+/// `dist_from_right` 是该列到最右列的像素距离：0 = 最新采样，数值越大越旧。
+/// 返回 `None` 表示这一列已经早于最早的采样（没有数据可画）。
+fn wave_ratio_at(series: &[f32], peak: f32, dist_from_right: f32, w: i32) -> Option<f32> {
+    let n = series.len();
+    if n == 0 || peak <= 0.0 {
+        return None;
+    }
+    let step = (w as f32 / WAVE_COLUMNS as f32).max(1.0);
+    let pos = n as f32 - 1.0 - dist_from_right / step;
+    if pos < 0.0 {
+        return None;
+    }
+    let i0 = (pos.floor() as usize).min(n - 1);
+    let i1 = (i0 + 1).min(n - 1);
+    let frac = pos - pos.floor();
+    let v = series[i0] * (1.0 - frac) + series[i1] * frac;
+    Some((v / peak).clamp(0.0, 1.0))
 }
 
 /// 波形背景：只保留一条中性基线和很淡的参考线，不使用整块彩色底。
@@ -1177,8 +1191,8 @@ fn draw_icon(layer: &Layer, kind: &str, x: i32, y: i32, s: i32) {
     }
 }
 
-/// 双通道波形：下行 / 读 自底向上（绿色），上行 / 写 自顶向下（另一种颜色）。
-/// 两条波共用同一个量程上限，占满同一个通道宽度。
+/// 双通道无极波形：下行 / 读 自底向上（实心），上行 / 写 自顶向下（半透明 + 亮边）。
+/// 两条波共用同一个量程上限，占满同一个通道宽度；轮廓同样逐像素插值，没有格子感。
 #[allow(clippy::too_many_arguments)]
 fn draw_wave_dual(
     layer: &Layer,
@@ -1198,65 +1212,33 @@ fn draw_wave_dual(
     if peak <= 0.0 {
         return;
     }
-    let step = (w as f32 / WAVE_COLUMNS as f32).floor().max(2.0) as i32;
-    let col_w = (step - 1).max(1);
-    let block_h = 3;
-    let gap_y = 1;
 
     // 上下行各占一半高度：下行从底部基线向上，上行从顶部基线向下。
-    // 这样两条波不再重叠，空心 / 实心的方向差异一眼可辨。
+    // 这样两条波不再重叠，实心 / 半透明的方向差异一眼可辨。
     let half_h = (h / 2).max(4);
     let down_y = y + h - half_h;
     let up_y = y;
+    let bottom = y + h;
 
-    // 下行 / 读：自底向上（下半区）
-    let n = down.len();
-    for (i, v) in down.iter().enumerate() {
-        let ratio = (v / peak).clamp(0.0, 1.0);
-        let fill = (half_h as f32 * ratio).round() as i32;
-        if fill <= 0 {
-            continue;
-        }
-        let cx = x + w - ((n - i) as i32) * step;
-        if cx + col_w <= x || cx >= x + w {
-            continue;
-        }
-        let bottom = y + h;
-        let top_limit = (bottom - fill).max(down_y);
-        let mut by = bottom;
-        while by > top_limit {
-            let top = (by - block_h).max(top_limit);
-            layer.rect_bar(cx, top, col_w, by - top, 235);
-            by = top - gap_y;
-        }
-    }
-
-    // 上行 / 写：自顶向下（上半区，空心描边块）
-    let n = up.len();
-    for (i, v) in up.iter().enumerate() {
-        let ratio = (v / peak).clamp(0.0, 1.0);
-        let fill = (half_h as f32 * ratio).round() as i32;
-        if fill <= 0 {
-            continue;
-        }
-        let cx = x + w - ((n - i) as i32) * step;
-        if cx + col_w <= x || cx >= x + w {
-            continue;
-        }
-        let top_limit = (up_y + fill).min(up_y + half_h);
-        let mut by = up_y;
-        while by < top_limit {
-            let bottom = (by + block_h).min(top_limit);
-            let bh = bottom - by;
-            layer.rect_bar2(cx, by, col_w, 1.min(bh), 235);
-            if bh > 1 {
-                layer.rect_bar2(cx, bottom - 1, col_w, 1, 235);
-                layer.rect_bar2(cx, by, 1, bh, 210);
-                if col_w > 1 {
-                    layer.rect_bar2(cx + col_w - 1, by, 1, bh, 210);
-                }
+    for px in x..x + w {
+        let dist = (x + w - 1 - px) as f32;
+        // 下行 / 读：自底向上（下半区，实心）
+        if let Some(ratio) = wave_ratio_at(down, peak, dist, w) {
+            let fill = (half_h as f32 * ratio).round() as i32;
+            if fill > 0 {
+                let top = (bottom - fill).max(down_y);
+                layer.rect_bar(px, top, 1, bottom - top, 235);
+                layer.rect_bar(px, top, 1, 1, 255);
             }
-            by = bottom + gap_y;
+        }
+        // 上行 / 写：自顶向下（上半区，半透明填充 + 亮边）
+        if let Some(ratio) = wave_ratio_at(up, peak, dist, w) {
+            let fill = (half_h as f32 * ratio).round() as i32;
+            if fill > 0 {
+                let end = (up_y + fill).min(up_y + half_h);
+                layer.rect_bar2(px, up_y, 1, end - up_y, 120);
+                layer.rect_bar2(px, end - 1, 1, 1, 235);
+            }
         }
     }
     // 中间分隔线就是两条波各自的基线；顶部再补一条淡线提示上行方向。
@@ -1447,6 +1429,16 @@ pub fn draw_panel(
                     Align::Right,
                 );
                 y += lh;
+                // 带动作的键值行（权限 / 电源计划）整行可点：命中区与绘制行严格一致。
+                if let Some(action) = &line.action {
+                    hits.push(Hit {
+                        x: margin,
+                        y: start_y,
+                        w: avail_w,
+                        h: lh,
+                        action: action.clone(),
+                    });
+                }
             }
             LineKind::Bar => {
                 layer.select_font(fonts.normal);

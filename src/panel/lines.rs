@@ -113,6 +113,10 @@ pub enum Action {
         path: Option<String>,
         start_time_unix: u64,
     },
+    /// 权限行：一键提权到 SYSTEM（右键触发，用户在 UAC 上用鼠标授权）。
+    Elevate,
+    /// 电源计划行：弹出方案列表切换。
+    PowerPlan,
 }
 
 /// 右侧竖向波形小窗。
@@ -1223,16 +1227,18 @@ pub fn build(s: &Snapshot, extra: &mut Extra<'_>, hist: &History) -> Vec<Line> {
             uptime_short(b.uptime_seconds)
         ),
     ));
-    out.push(Line::kv(
+    let mut line = Line::kv(
         "权限",
         if extra.system {
-            "SYSTEM（系统最高权限）"
+            "SYSTEM（系统最高权限）".to_string()
         } else if extra.elevated {
-            "管理员（最高可用）"
+            "管理员 · 右键升到 SYSTEM".to_string()
         } else {
-            "普通用户"
+            "普通用户 · 右键一键提权".to_string()
         },
-    ));
+    );
+    line.action = Some(Action::Elevate);
+    out.push(line);
     out.push(Line::kv(
         "进程 / 线程",
         format!(
@@ -1331,8 +1337,9 @@ pub fn build(s: &Snapshot, extra: &mut Extra<'_>, hist: &History) -> Vec<Line> {
     out.push(l);
     if let Some(p) = &c.power_plan {
         let name = p.split(" (").next().unwrap_or(p).to_string();
-        let mut l = Line::kv("电源计划", name);
+        let mut l = Line::kv("电源计划", format!("{name} · 点击切换"));
         l.side = true;
+        l.action = Some(Action::PowerPlan);
         out.push(l);
     }
     let mut l = Line::kv(
