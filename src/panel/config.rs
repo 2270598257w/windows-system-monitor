@@ -48,6 +48,12 @@ pub struct PanelConfig {
     pub visible: bool,
     /// 可选：用户显式指定的 LibreHardwareMonitor.exe 路径。
     pub lhm_path: Option<String>,
+    /// 音频特效方案：0=极光光带 1=频谱柱 2=声波曲线 3=粒子流 4=脉冲环 5=关闭
+    pub fx_kind: u32,
+    /// 特效强度档位：0=弱 1=中 2=强
+    pub fx_intensity: u32,
+    /// 特效速度档位：0=慢 1=中 2=快
+    pub fx_speed: u32,
 }
 
 impl Default for PanelConfig {
@@ -70,6 +76,9 @@ impl Default for PanelConfig {
             auto_fit: true,
             visible: true,
             lhm_path: None,
+            fx_kind: 0,
+            fx_intensity: 1,
+            fx_speed: 1,
         }
     }
 }
@@ -104,7 +113,9 @@ impl PanelConfig {
             }
         }
         if let Ok(text) = std::fs::read_to_string(path) {
-            if let Ok(saved) = serde_json::from_str::<PanelConfig>(&text) {
+            // 手工编辑过的配置可能带 BOM，去掉再解析，否则整份配置会被当成无效而丢弃。
+            let text = text.trim_start_matches('\u{feff}');
+            if let Ok(saved) = serde_json::from_str::<PanelConfig>(text) {
                 cfg = saved;
             }
         }
@@ -132,6 +143,9 @@ impl PanelConfig {
         self.vol_hover_width = self.vol_hover_width.clamp(1, 64);
         self.vol_hit_width = self.vol_hit_width.clamp(self.vol_hover_width, 128);
         self.battery_thickness = self.battery_thickness.clamp(1, 32);
+        self.fx_kind = self.fx_kind.min(5);
+        self.fx_intensity = self.fx_intensity.min(2);
+        self.fx_speed = self.fx_speed.min(2);
     }
 
     /// 0xRRGGBB -> (r, g, b)

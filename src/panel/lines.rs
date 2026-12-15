@@ -117,6 +117,12 @@ pub enum Action {
     Elevate,
     /// 电源计划行：弹出方案列表切换。
     PowerPlan,
+    /// 特效设置界面：选方案 / 调强度 / 调速度 / 打开 / 关闭界面。
+    FxSelect(u32),
+    FxIntensity,
+    FxSpeed,
+    FxOpen,
+    FxClose,
 }
 
 /// 右侧竖向波形小窗。
@@ -203,7 +209,7 @@ impl Line {
             ..Self::new(LineKind::Clock)
         }
     }
-    fn section(s: impl Into<String>) -> Self {
+    pub fn section(s: impl Into<String>) -> Self {
         Self {
             label: s.into(),
             ..Self::new(LineKind::Section)
@@ -301,6 +307,16 @@ impl Line {
     }
     fn spacer() -> Self {
         Self::new(LineKind::Spacer)
+    }
+    /// 特效设置界面的一行：键值行 + 可点击动作。
+    pub fn fx_row(label: impl Into<String>, value: impl Into<String>, action: Action) -> Self {
+        Self {
+            kind: LineKind::Kv,
+            label: label.into(),
+            value: value.into(),
+            action: Some(action),
+            ..Self::new(LineKind::Kv)
+        }
     }
 }
 
@@ -1239,6 +1255,7 @@ pub fn build(s: &Snapshot, extra: &mut Extra<'_>, hist: &History) -> Vec<Line> {
     );
     line.action = Some(Action::Elevate);
     out.push(line);
+    out.push(Line::fx_row("音频特效", "点击设置", Action::FxOpen));
     out.push(Line::kv(
         "进程 / 线程",
         format!(

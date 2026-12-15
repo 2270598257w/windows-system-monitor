@@ -17,6 +17,7 @@ pub use cleanup_ui::{
     window_pids as cleanup_window_pids_for_cli,
 };
 pub mod config;
+pub mod fx;
 pub mod glow;
 pub mod lines;
 pub mod netprobe;
@@ -127,6 +128,7 @@ const CMD_INTERVAL_2S: usize = 131;
 const CMD_INTERVAL_5S: usize = 132;
 const CMD_LHM: usize = 140;
 const CMD_ELEVATE: usize = 150;
+const CMD_FX: usize = 160;
 const CMD_EXIT: usize = 199;
 
 /// 启动参数。
@@ -222,6 +224,13 @@ struct App {
     glow: Option<glow::Glow>,
     /// 音频频谱采集器：有声音时才启动采集线程。
     spectrum: spectrum::Spectrum,
+    /// 桌面特效层（屏幕底部正中的频谱柱 / 曲线 / 粒子 / 脉冲环）。
+    fx: fx::Fx,
+    /// 特效设置界面：独立窗口 + 位图 + 命中区。
+    fx_win: HWND,
+    fx_layer: Option<Layer>,
+    fx_layout: render::Layout,
+    fx_open: bool,
     log: Option<File>,
     dump: Option<String>,
     dumped: bool,
@@ -904,6 +913,11 @@ fn action_name(a: Option<&Action>) -> &'static str {
         Some(Action::ForceKill { .. }) => "强制关闭",
         Some(Action::Elevate) => "提权",
         Some(Action::PowerPlan) => "电源计划",
+        Some(Action::FxSelect(_)) => "特效方案",
+        Some(Action::FxIntensity) => "特效强度",
+        Some(Action::FxSpeed) => "特效速度",
+        Some(Action::FxOpen) => "打开特效设置",
+        Some(Action::FxClose) => "关闭特效设置",
     }
 }
 
@@ -1265,6 +1279,81 @@ unsafe fn show_power_menu(app: *mut App, owner: HWND) {
     render_panel(&mut *app);
 }
 
+/// 特效设置界面：方案列表 + 强度 / 速度档位，复用面板的绘制与命中逻辑。
+unsafe fn render_fx_settings(app: &mut App) {
+    let Some(layer) = app.fx_layer.as_mut() else {
+        return;
+    };
+    const NAMES: [&str; 6] = ["极光光带", "频谱柱", "声波曲线", "粒子流", "脉冲环", "关闭"];
+    const LEVELS: [&str; 3] = ["弱", "中", "强"];
+    const SPEEDS: [&str; 3] = ["慢", "中", "快"];
+    let mut lines: Vec<Line> = Vec::with_capacity(12);
+    lines.push(Line::section("音频特效 · 方案"));
+    for (i, name) in NAMES.iter().enumerate() {
+        let mark = if app.cfg.fx_kind == i as u32 {
+            "✓ 当前"
+        } else {
+            ""
+        };
+        lines.push(Line::fx_row(*name, mark, Action::FxSelect(i as u32)));
+    }
+    lines.push(Line::section("参数"));
+    lines.push(Line::fx_row(
+        "强度",
+        LEVELS[app.cfg.fx_intensity.min(2) as usize],
+        Action::FxIntensity,
+    ));
+    lines.push(Line::fx_row(
+        "速度",
+        SPEEDS[app.cfg.fx_speed.min(2) as usize],
+        Action::FxSpeed,
+    ));
+    lines.push(Line::fx_row("关闭设置", "", Action::FxClose));
+    let layout = render::draw_panel(
+        layer,
+        &lines,
+        0.94,
+        0.55,
+        app.cfg.rgb(),
+        app.cfg.bar_rgb(),
+        app.cfg.font_size,
+        false,
+        false,
+    );
+    app.fx_layout = layout;
+}
+
+/// 打开 / 关闭特效设置界面（独立窗口，居中、置顶）。
+unsafe fn toggle_fx_settings(app: *mut App) {
+    let app = &mut *app;
+    if app.fx_win.is_null() || app.fx_layer.is_none() {
+        return;
+    }
+    if app.fx_open {
+        ShowWindow(app.fx_win, SW_HIDE);
+        app.fx_open = false;
+        return;
+    }
+    let w = 360;
+    let h = 430;
+    let x = ((app.screen_w - w) / 2).max(0);
+    let y = ((app.screen_h - h) / 3).max(0);
+    if let Some(layer) = app.fx_layer.as_mut() {
+        layer.resize(x, y, w, h);
+    }
+    SetWindowPos(
+        app.fx_win,
+        HWND_TOPMOST,
+        x,
+        y,
+        w,
+        h,
+        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+    );
+    render_fx_settings(app);
+    app.fx_open = true;
+}
+
 unsafe fn handle_action(app: *mut App, action: Action) {
     match action {
         Action::Shutdown => {
@@ -1302,6 +1391,30 @@ unsafe fn handle_action(app: *mut App, action: Action) {
         Action::OpenProcManager { pid, name } => open_proc_manager(app, pid, &name),
         Action::Elevate => elevate_self(app),
         Action::PowerPlan => show_power_menu(app, (*app).panel),
+        Action::FxOpen => toggle_fx_settings(app),
+        Action::FxClose => {
+            if (*app).fx_open {
+                ShowWindow((*app).fx_win, SW_HIDE);
+                (*app).fx_open = false;
+            }
+        }
+        Action::FxSelect(kind) => {
+            (*app).cfg.fx_kind = kind.min(5);
+            (*app).cfg.sanitize();
+            (*app).cfg.save();
+            log_line(&mut *app, &format!("特效方案切换为 {kind}"));
+            render_fx_settings(&mut *app);
+        }
+        Action::FxIntensity => {
+            (*app).cfg.fx_intensity = ((*app).cfg.fx_intensity + 1) % 3;
+            (*app).cfg.save();
+            render_fx_settings(&mut *app);
+        }
+        Action::FxSpeed => {
+            (*app).cfg.fx_speed = ((*app).cfg.fx_speed + 1) % 3;
+            (*app).cfg.save();
+            render_fx_settings(&mut *app);
+        }
         Action::ForceKill {
             pid,
             name,
@@ -1484,7 +1597,7 @@ unsafe fn run_cleanup_inner(app: *mut App) {
 
 unsafe fn show_menu(app: *mut App, owner: HWND) {
     let menu = CreatePopupMenu();
-    let items: [(usize, &str); 22] = [
+    let items: [(usize, &str); 23] = [
         (CMD_TOGGLE, if (*app).cfg.visible { "隐藏面板" } else { "显示面板" }),
         (0, ""),
         (CMD_FONT_UP, "字体放大"),
@@ -1506,6 +1619,7 @@ unsafe fn show_menu(app: *mut App, owner: HWND) {
         (CMD_INTERVAL_5S, "刷新间隔：5 秒"),
         (CMD_LHM, "传感器：选择 LibreHardwareMonitor…"),
         (CMD_ELEVATE, "权限：一键提权到 SYSTEM"),
+        (CMD_FX, "音频特效设置…"),
         (CMD_EXIT, "退出"),
     ];
     for (id, text) in items {
@@ -1609,6 +1723,10 @@ unsafe fn handle_command(app: *mut App, cmd: usize) {
         }
         CMD_ELEVATE => {
             elevate_self(app);
+            return;
+        }
+        CMD_FX => {
+            toggle_fx_settings(app);
             return;
         }
         CMD_EXIT => {
@@ -1858,8 +1976,18 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             }
             app.spectrum.stop_if_idle(level);
             let bands = app.spectrum.bands();
+            let bands_ref = bands.as_ref().map(|b| &b[..]);
+            // 特效方案：0 = 边缘极光光带，1~4 = 桌面特效层，5 = 关闭。
+            app.fx.kind = app.cfg.fx_kind;
+            app.fx.intensity = app.cfg.fx_intensity;
+            app.fx.speed = app.cfg.fx_speed;
+            app.fx.render(app.level, bands_ref, 0.05);
             if let Some(glow) = app.glow.as_mut() {
-                glow.update(app.level, bands.as_ref().map(|b| &b[..]));
+                if app.cfg.fx_kind == 0 {
+                    glow.update(app.level, bands_ref);
+                } else {
+                    glow.hide();
+                }
             }
 
             // 时钟：秒变化时重排整屏
@@ -1922,6 +2050,21 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             0
         }
         WM_LBUTTONDOWN => {
+            // 特效设置界面是独立窗口，命中区用它自己的布局。
+            if hwnd == app.fx_win && !app.fx_win.is_null() {
+                let x = (l & 0xFFFF) as i16 as i32;
+                let y = ((l >> 16) & 0xFFFF) as i16 as i32;
+                if let Some(action) = app
+                    .fx_layout
+                    .hits
+                    .iter()
+                    .find(|h| h.contains(x, y))
+                    .map(|h| h.action.clone())
+                {
+                    handle_action(app_ptr, action);
+                }
+                return 0;
+            }
             if hwnd == app.panel {
                 let x = (l & 0xFFFF) as i16 as i32;
                 let y = ((l >> 16) & 0xFFFF) as i16 as i32;
@@ -2289,6 +2432,20 @@ pub fn run(mut cfg: PanelConfig, opts: RunOptions<'_>) -> Result<()> {
         );
         // 屏幕边缘光带：先于黑幕创建，调光时黑幕盖在它上面，光带跟着屏幕一起变暗。
         let glow = Some(glow::Glow::new(&work, cfg.bar_rgb()));
+        // 桌面特效层（底部正中）与它的设置界面。
+        let fx = fx::Fx::new(&work, cfg.fx_kind, cfg.fx_intensity, cfg.fx_speed);
+        let fx_win = create_window(
+            WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+            0,
+            0,
+            360,
+            430,
+        );
+        let fx_layer = if fx_win.is_null() {
+            None
+        } else {
+            Layer::new(fx_win, 0, 0, 360, 430)
+        };
         // 软件调光用的全屏黑幕：创建后默认隐藏，亮度低于 100% 时才显示。
         let dim = create_dim_window(screen_w, screen_h);
         if panel.is_null()
@@ -2391,6 +2548,11 @@ pub fn run(mut cfg: PanelConfig, opts: RunOptions<'_>) -> Result<()> {
             last_dbl_trigger: None,
             glow,
             spectrum: spectrum::Spectrum::new(),
+            fx,
+            fx_win,
+            fx_layer,
+            fx_layout: render::Layout::default(),
+            fx_open: false,
             log,
             dump: opts.dump.map(|p| p.to_string()),
             dumped: false,
