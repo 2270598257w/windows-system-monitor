@@ -26,6 +26,11 @@ const HALF_LIFE_SECS: f64 = 600.0;
 /// 降档滞回：只有低于下一档上限的 90% 才降档，避免在档位边界上来回跳，
 /// 又不会让 8 KB/s 这种"其实还在绿档"的速度长期卡在黄档。
 const TIER_HYSTERESIS: f64 = 0.9;
+/// 换档后的最短保持时间：这段时间内只允许升档、不允许降档，
+/// 避免速度在档位边界附近抖动时量程来回跳（波形会一闪一闪）。
+const TIER_DWELL: Duration = Duration::from_secs(3);
+/// 显示量程每帧向目标靠近的比例：约 6~8 帧（2 秒左右）平滑过渡完。
+const SMOOTH_STEP: f64 = 0.35;
 /// 合理速率上限（64 GiB/s）：超过它的记录一律视为计数器异常并丢弃。
 const MAX_REASONABLE: f64 = 64.0 * 1024.0 * 1024.0 * 1024.0;
 
@@ -56,6 +61,11 @@ pub struct Peaks {
     values: HashMap<String, f64>,
     /// 每个通道当前所处的档位（1~3），用于三档自适应量程。
     tiers: HashMap<String, u8>,
+    /// 每个通道当前**显示**用的波形上限：向目标档位上限平滑过渡，
+    /// 量程变化不再瞬间跳变（否则历史采样会一下子从"看不见"变成"一大块"）。
+    shown: HashMap<String, f64>,
+    /// 每个通道上次换档的时刻：换档后要稳住一段时间才允许再降档，避免来回跳。
+    switched: HashMap<String, Instant>,
     path: PathBuf,
     dirty: bool,
     last_save: Instant,
@@ -98,6 +108,8 @@ impl Peaks {
             boot_id,
             values,
             tiers: HashMap::new(),
+            shown: HashMap::new(),
+            switched: HashMap::new(),
             path,
             dirty: false,
             last_save: Instant::now(),
@@ -148,29 +160,48 @@ impl Peaks {
     /// - 第 3 档（红）= 峰值本身。
     ///
     /// 突破当前档位上限立即升档；回落到下一档上限的 80% 以下（带滞回）自动降档。
+    /// 返回的上限是**平滑过渡**后的显示值：档位切换时量程会在几帧内滑过去，
+    /// 波形是连续变形而不是瞬间换一张脸（否则看起来就是一闪一闪）。
     pub fn observe_tiered(&mut self, kind: &str, down: f64, up: f64) -> (f64, u8) {
         self.observe(kind, down, up);
         let peak = self.scale_of(kind);
         let floor = tier1_floor(kind);
         let yellow = (peak * YELLOW_FRACTION).max(floor * 1.1);
         let tier = self.tier_of(kind, down.max(up), floor, yellow);
-        let top = match tier {
+        let target = match tier {
             1 => floor,
             2 => yellow,
             _ => peak,
         };
-        (top, tier)
+        let shown = self.shown.entry(kind.to_string()).or_insert(target);
+        *shown += (target - *shown) * SMOOTH_STEP;
+        if (*shown - target).abs() <= target * 0.01 {
+            *shown = target;
+        }
+        (*shown, tier)
     }
 
-    /// 按当前速度与两档上限决定档位；升档即时、降档带滞回。
+    /// 按当前速度与两档上限决定档位；升档即时、降档带滞回与最短保持时间。
     fn tier_of(&mut self, kind: &str, value: f64, floor: f64, yellow: f64) -> u8 {
         let v = if value.is_finite() { value.max(0.0) } else { 0.0 };
         let mut tier = self.tiers.get(kind).copied().unwrap_or(1).clamp(1, 3);
+        let before = tier;
         while tier < 3 && v > if tier == 1 { floor } else { yellow } {
             tier += 1;
         }
-        while tier > 1 && v < if tier == 3 { yellow } else { floor } * TIER_HYSTERESIS {
-            tier -= 1;
+        // 降档要稳住：刚换过档就先不降，避免量程在两档之间来回跳。
+        let settled = self
+            .switched
+            .get(kind)
+            .map(|t| t.elapsed() >= TIER_DWELL)
+            .unwrap_or(true);
+        if settled {
+            while tier > 1 && v < if tier == 3 { yellow } else { floor } * TIER_HYSTERESIS {
+                tier -= 1;
+            }
+        }
+        if tier != before {
+            self.switched.insert(kind.to_string(), Instant::now());
         }
         self.tiers.insert(kind.to_string(), tier);
         tier
