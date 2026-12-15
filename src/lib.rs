@@ -79,11 +79,20 @@ fn timed(out: &mut Vec<SectionTiming>, name: &str, f: &mut dyn FnMut()) {
 /// 变化缓慢、适合缓存的静态区块。
 #[derive(Debug, Clone, Default)]
 struct StaticBundle {
+    /// 已完成采集的子块（`READY_*` 位掩码）。后台线程每采完一块就发布一次快照，
+    /// 接收方只覆盖掩码里标明已采好的块，免得半成品快照把还没轮到的块清空
+    /// （表现为启动头一两秒「账户」等静态行一闪一闪地空掉）。
+    ready: u8,
     hardware: hardware::HardwareInfo,
     activation: activation::ActivationInfo,
     usage_static: usage::UsageStatic,
     power_events: Vec<boot::PowerEvent>,
 }
+
+const READY_HARDWARE: u8 = 1 << 0;
+const READY_ACTIVATION: u8 = 1 << 1;
+const READY_USAGE: u8 = 1 << 2;
+const READY_POWER: u8 = 1 << 3;
 
 /// 采集器：持有 sysinfo 状态与上一次快照的原始计数，用于计算速率等增量指标。
 ///
@@ -198,14 +207,18 @@ impl SysMon {
                     // 启动后先把四块静态信息全部补齐；之后每 5 分钟后台刷新一轮。
                     // 任何一块耗时多久都不会影响面板实时数据。
                     bundle.hardware = hardware::collect(&mut wmi);
+                    bundle.ready |= READY_HARDWARE;
                     let _ = static_tx.send(bundle.clone());
                     bundle.activation =
                         activation::collect(&mut wmi, &mut slmgr_cache, false);
+                    bundle.ready |= READY_ACTIVATION;
                     let _ = static_tx.send(bundle.clone());
                     users.refresh();
                     bundle.usage_static = usage::collect_static(&mut wmi, &users);
+                    bundle.ready |= READY_USAGE;
                     let _ = static_tx.send(bundle.clone());
                     bundle.power_events = boot::collect_power_events(&mut wmi);
+                    bundle.ready |= READY_POWER;
                     let _ = static_tx.send(bundle.clone());
                     std::thread::sleep(Duration::from_secs(300));
                 }
@@ -405,7 +418,10 @@ impl SysMon {
             let mut bundle = self.static_bundle.clone();
             for i in due_static {
                 match i {
-                    0 => bundle.hardware = hardware::collect(&mut wmi),
+                    0 => {
+                        bundle.hardware = hardware::collect(&mut wmi);
+                        bundle.ready |= READY_HARDWARE;
+                    }
                     1 => {
                         let mut cache = self.slmgr_cache.clone();
                         bundle.activation = activation::collect(
@@ -414,6 +430,7 @@ impl SysMon {
                             self.force_slmgr,
                         );
                         self.slmgr_cache = cache;
+                        bundle.ready |= READY_ACTIVATION;
                     }
                     2 => {
                         let Ok(mut users) = Users::new() else {
@@ -421,8 +438,12 @@ impl SysMon {
                         };
                         users.refresh();
                         bundle.usage_static = usage::collect_static(&mut wmi, &users);
+                        bundle.ready |= READY_USAGE;
                     }
-                    _ => bundle.power_events = boot::collect_power_events(&mut wmi),
+                    _ => {
+                        bundle.power_events = boot::collect_power_events(&mut wmi);
+                        bundle.ready |= READY_POWER;
+                    }
                 }
                 self.static_at[i] = Some(Instant::now());
                 static_refreshed = true;
@@ -430,18 +451,28 @@ impl SysMon {
             self.static_bundle = bundle;
         }
 
-        // 后台线程通过 channel 发布完整快照；`try_iter().last()` 丢掉中间过期结果。
-        let bundle = self
-            .static_rx
-            .as_ref()
-            .and_then(|rx| rx.try_iter().last())
-            .map(|b| {
-                self.static_bundle = b.clone();
+        // 后台线程通过 channel 发布快照；一次收齐 channel 里的全部结果，
+        // 按「已采好的块」逐块合并进缓存，中间过期结果直接被后面的覆盖掉。
+        if let Some(rx) = self.static_rx.as_ref() {
+            for b in rx.try_iter() {
+                if b.ready & READY_HARDWARE != 0 {
+                    self.static_bundle.hardware = b.hardware;
+                }
+                if b.ready & READY_ACTIVATION != 0 {
+                    self.static_bundle.activation = b.activation;
+                }
+                if b.ready & READY_USAGE != 0 {
+                    self.static_bundle.usage_static = b.usage_static;
+                }
+                if b.ready & READY_POWER != 0 {
+                    self.static_bundle.power_events = b.power_events;
+                }
+                self.static_bundle.ready |= b.ready;
                 self.static_at.iter_mut().for_each(|t| *t = Some(now));
                 static_refreshed = true;
-                b
-            })
-            .unwrap_or_else(|| self.static_bundle.clone());
+            }
+        }
+        let bundle = self.static_bundle.clone();
 
         // ---- 性能计数器 / 内存计数器 / GPU：按 slow_interval 刷新 ----
         let slow_elapsed = self
