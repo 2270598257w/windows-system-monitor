@@ -1,10 +1,10 @@
 # Windows 系统监控面板
 
-### ⬇️ [**点这里下载 Windows 成品（sysmon-panel.exe，3 MB，免安装，双击就能用）**](https://ghfast.top/https://github.com/2270598257w/windows-system-monitor/releases/download/v0.1.0/sysmon-panel.exe)
+### ⬇️ [**点这里下载 Windows 成品（sysmon-panel.exe，3 MB，免安装，双击就能用）**](https://ghfast.top/https://github.com/2270598257w/windows-system-monitor/releases/download/v0.2.0/sysmon-panel.exe)
 
-国内直连可下（镜像加速，内容和官方 Release 完全一致）；网络好时也可用 [官方原链](https://github.com/2270598257w/windows-system-monitor/releases/download/v0.1.0/sysmon-panel.exe)。
+国内直连可下（镜像加速，内容和官方 Release 完全一致）；网络好时也可用 [官方原链](https://github.com/2270598257w/windows-system-monitor/releases/download/v0.2.0/sysmon-panel.exe)。
 
-**[命令行版 sysmon.exe](https://ghfast.top/https://github.com/2270598257w/windows-system-monitor/releases/download/v0.1.0/sysmon.exe)** ｜ **[完整源码 zip](https://ghfast.top/https://github.com/2270598257w/windows-system-monitor/archive/refs/heads/main.zip)** ｜ **[Release 说明](https://github.com/2270598257w/windows-system-monitor/releases)**
+**[命令行版 sysmon.exe](https://ghfast.top/https://github.com/2270598257w/windows-system-monitor/releases/download/v0.2.0/sysmon.exe)** ｜ **[完整源码 zip](https://ghfast.top/https://github.com/2270598257w/windows-system-monitor/archive/refs/heads/main.zip)** ｜ **[Release 说明](https://github.com/2270598257w/windows-system-monitor/releases)**
 
 不用装 .NET、不用装 VC 运行库、不用装 Python，exe 拷到任何 Windows 10/11 上双击即可运行。
 
@@ -62,7 +62,7 @@ Windows 上的一块"贴桌面"实时监控面板：半透明浮在桌面右侧�
 
 ### 直接用（推荐，不用编译）
 
-1. 点最上面的 [下载链接](https://github.com/2270598257w/windows-system-monitor/releases/download/v0.1.0/sysmon-panel.exe)，拿到 `sysmon-panel.exe`
+1. 点最上面的 [下载链接](https://github.com/2270598257w/windows-system-monitor/releases/download/v0.2.0/sysmon-panel.exe)，拿到 `sysmon-panel.exe`
 2. 双击运行，面板会贴在桌面右侧
 3. 右键托盘图标可以改位置、透明度、字号、刷新间隔，或者退出
 
