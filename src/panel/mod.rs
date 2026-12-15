@@ -289,24 +289,19 @@ unsafe fn close_other_instances() {
 }
 
 /// 边条可见核心宽度（像素），随屏幕高度自适应；悬停 / 拖动时变宽。
-unsafe fn bar_core_width(app: &App, active: bool) -> i32 {
-    let k = app.scale;
-    if active {
-        ((app.cfg.vol_hover_width as f32 * k).round() as i32).max(2)
-    } else {
-        ((app.cfg.vol_strip_width as f32 * k).round() as i32).max(1)
-    }
+unsafe fn bar_core_width(app: &App, _active: bool) -> i32 {
+    // 不再随悬停 / 拖动变粗：用户反馈"鼠标移过去自动变粗"很干扰。
+    ((app.cfg.vol_strip_width as f32 * app.scale).round() as i32).max(1)
 }
 
 unsafe fn vol_core_width(app: &App) -> i32 {
-    bar_core_width(app, app.hover_vol || app.drag_target == 1)
+    bar_core_width(app, false)
 }
 
 unsafe fn bright_core_width(app: &App) -> i32 {
-    bar_core_width(app, app.hover_bright || app.drag_target == 2)
+    bar_core_width(app, false)
 }
 
-/// 边条命中区宽度（像素），随屏幕高度自适应。
 /// 边条命中区宽度（像素），随屏幕高度自适应。
 /// 命中区必须盖住整条荧光晕（窗口宽度）再外扩一点：只按核心宽度算的话，
 /// 看着像条的地方会点不动。
@@ -314,7 +309,6 @@ unsafe fn vol_hit_width(app: &App) -> i32 {
     let k = app.scale;
     ((app.cfg.vol_hit_width as f32 * k).round() as i32)
         .max((VOL_WIN_W as f32 * k).round() as i32 + 4)
-        .max(bar_core_width(app, true))
         .max(18)
 }
 
@@ -1383,11 +1377,15 @@ unsafe extern "system" fn mouse_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT
         let app_ptr = HOOK_APP.load(Ordering::Relaxed);
         if !app_ptr.is_null() {
             let ms = &*(l as *const MSLLHOOKSTRUCT);
-            if bar_event_for(app_ptr, w as u32, ms.pt) {
+            let msg = w as u32;
+            if bar_event_for(app_ptr, msg, ms.pt) {
                 let packed = ((ms.pt.x & 0xFFFF) | ((ms.pt.y & 0xFFFF) << 16)) as isize;
                 PostMessageW((*app_ptr).panel, WM_BAR, w, packed);
-                // 吞掉这次右键：桌面菜单 / 下面的窗口不会收到。
-                return 1;
+                // 只有右键需要吞掉（否则桌面菜单会弹出来）。移动事件必须放行：
+                // 吞掉之后鼠标悬在边条上时下面的窗口收不到移动消息，鼠标就像被吸住。
+                if msg == WM_RBUTTONDOWN || msg == WM_RBUTTONUP {
+                    return 1;
+                }
             }
         }
     }
@@ -1446,9 +1444,9 @@ unsafe fn handle_bar_event(app: *mut App, msg: u32, l: LPARAM) {
             let hv = which == 1;
             let hb = which == 2;
             if hv != (*app).hover_vol || hb != (*app).hover_bright {
+                // 边条不再随悬停变粗，所以这里不用重画，只在离开时收起提示框。
                 (*app).hover_vol = hv;
                 (*app).hover_bright = hb;
-                render_bars(&mut *app);
                 if !hv && !hb {
                     hide_popup(&mut *app);
                 }
@@ -1467,7 +1465,6 @@ unsafe fn handle_bar_event(app: *mut App, msg: u32, l: LPARAM) {
             (*app).drag_target = 0;
             (*app).hover_vol = which == 1;
             (*app).hover_bright = which == 2;
-            render_bars(&mut *app);
             if which != 0 {
                 show_bar_popup(app, which, x, y);
             } else {

@@ -1486,10 +1486,9 @@ pub fn draw_panel(
                 y += lh;
             }
             LineKind::Wave => {
-                // 最近约 2 秒没有流量时整块波形不画
-                let has_data = line.series.iter().rev().take(6).any(|v| *v > 0.0)
-                    || line.series2.iter().rev().take(6).any(|v| *v > 0.0);
-                if has_data {
+                // 波形区常驻：空闲时也照画（刻度与档位都在）。原来"最近没流量就不画"，
+                // 流量一断一续就整块消失 / 出现，看起来就是一闪一闪。
+                {
                     let h = fonts.wave_height;
                     layer.select_font(fonts.small);
                     let label_w = ((avail_w as f32) * 0.34).round().max(48.0) as i32;
@@ -1632,9 +1631,8 @@ pub fn draw_panel(
                 layer.select_font(fonts.small);
                 layer.text(&line.aux, margin, y, avail_w, fonts.small_height, 145, Align::Left);
                 y += fonts.small_height;
-                let has_data = line.series.iter().rev().take(6).any(|v| *v > 0.0)
-                    || line.series2.iter().rev().take(6).any(|v| *v > 0.0);
-                if has_data {
+                // 波形区常驻（空闲时也画），避免流量一断一续时整块闪。
+                {
                     let wh = fonts.wave_height;
                     layer.zone_wave(
                         margin,
@@ -1962,18 +1960,10 @@ fn measure_height(fonts: &Fonts, lines: &[Line]) -> i32 {
             LineKind::Section => fonts.small_height + 4,
             LineKind::Note => fonts.small_height,
             LineKind::Kv | LineKind::Bar | LineKind::Proc => fonts.line_height,
-            LineKind::Wave => {
-                let has_data = line.series.iter().rev().take(6).any(|v| *v > 0.0)
-                    || line.series2.iter().rev().take(6).any(|v| *v > 0.0);
-                if has_data { fonts.wave_height } else { 0 }
-            }
+            LineKind::Wave => fonts.wave_height,
             LineKind::Channel => {
-                let has_data = line.series.iter().rev().take(6).any(|v| *v > 0.0)
-                    || line.series2.iter().rev().take(6).any(|v| *v > 0.0);
-                // 名称 + 速率两行，再加辅助说明与波形
-                fonts.line_height * 2
-                    + fonts.small_height
-                    + if has_data { fonts.wave_height } else { 0 }
+                // 名称 + 速率两行，再加辅助说明与常驻波形
+                fonts.line_height * 2 + fonts.small_height + fonts.wave_height
             }
             LineKind::Disk => {
                 let has_io = line.series.iter().rev().take(6).any(|v| *v > 0.0)
