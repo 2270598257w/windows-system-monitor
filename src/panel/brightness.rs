@@ -1,49 +1,38 @@
 //! 屏幕亮度控制。
 //!
-//! 优先走 WMI `WmiMonitorBrightness`（笔记本内屏的真实背光亮度），拿不到时退回
-//! 伽马斜坡（`SetDeviceGammaRamp`，纯软件调光，任何显示器都可用）。
+//! 优先走 WMI `WmiMonitorBrightness`（笔记本内屏的真实背光亮度）；拿不到时退回
+//! "黑幕叠加"：在屏幕最上层盖一层半透明纯黑窗口，按亮度调它的透明度。
 //!
-//! 没有采用 DDC/CI（dxva2）：部分虚拟显示器 / 远程桌面驱动在
-//! `GetPhysicalMonitorsFromHMONITOR` 里直接崩溃，会把整个面板带死。
+//! 没有采用的两种方案（都在这台机器上实测过）：
+//! - DDC/CI（dxva2）：部分虚拟显示器 / 远程桌面驱动在 `GetPhysicalMonitorsFromHMONITOR`
+//!   里直接崩溃，会把整个面板带死；
+//! - 伽马斜坡（`SetDeviceGammaRamp`）：虚拟显示器会接受调用、读回来的斜坡也对，但画面
+//!   一点不变——亮度条拖了等于没拖。
 //!
-//! 两种接口每次调用都要几十毫秒以上，所以全部放在后台线程里做：界面线程只写一个
-//! "目标值"，由后台线程合并后下发，绝不阻塞消息循环或鼠标钩子。
+//! WMI 每次调用要几十毫秒以上，所以放在后台线程里做；黑幕需要窗口句柄，由界面线程
+//! 直接执行（`set_brightness`），后台线程只负责把数值发布出去。
 
 use std::collections::HashMap;
-use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Graphics::Gdi::{GetDC, HDC, ReleaseDC};
 use wmi::{Variant, WMIConnection};
 
 /// 没有待应用的目标值。
 const NONE: u32 = u32::MAX;
 /// 亮度读取间隔：其它程序（快捷键 / 显示器 OSD）改了亮度也能同步过来。
 const READ_EVERY: Duration = Duration::from_secs(2);
-/// 软件调光的下限：再暗就看不清屏幕了。
-const MIN_GAMMA: f32 = 0.08;
-
-/// `RAMP`（wingdi.h）：三个通道各 256 个 16 位输出值。
-#[repr(C)]
-struct Ramp {
-    red: [u16; 256],
-    green: [u16; 256],
-    blue: [u16; 256],
-}
-
-#[link(name = "gdi32")]
-unsafe extern "system" {
-    fn GetDeviceGammaRamp(hdc: HDC, ramp: *mut Ramp) -> i32;
-    fn SetDeviceGammaRamp(hdc: HDC, ramp: *const Ramp) -> i32;
-}
 
 /// 亮度控制器：后台线程负责与显示器通信，界面线程只读写这里的原子量。
 pub struct BrightnessControl {
     value: Arc<Mutex<Option<f32>>>,
     pending: Arc<AtomicU32>,
     running: Arc<AtomicBool>,
+    /// 实际用上的设备：0 未就绪、1 笔记本内屏（WMI）、2 黑幕叠加。
+    kind: Arc<AtomicU8>,
+    /// 最近一次下发结果：0 未下发、1 成功、2 失败。
+    last_set: Arc<AtomicU8>,
 }
 
 impl BrightnessControl {
@@ -51,22 +40,60 @@ impl BrightnessControl {
         let value = Arc::new(Mutex::new(None));
         let pending = Arc::new(AtomicU32::new(NONE));
         let running = Arc::new(AtomicBool::new(true));
-        let (v, p, r) = (
+        let kind = Arc::new(AtomicU8::new(0));
+        let last_set = Arc::new(AtomicU8::new(0));
+        let (v, p, r, k, s) = (
             Arc::clone(&value),
             Arc::clone(&pending),
             Arc::clone(&running),
+            Arc::clone(&kind),
+            Arc::clone(&last_set),
         );
-        std::thread::spawn(move || worker(v, p, r));
+        std::thread::spawn(move || worker(v, p, r, k, s));
         Self {
             value,
             pending,
             running,
+            kind,
+            last_set,
         }
     }
 
-    /// 当前亮度（0~1）；`None` 表示这台机器的显示器不支持亮度控制。
+    /// 当前亮度（0~1）；`None` 表示亮度控制还没就绪。
     pub fn value(&self) -> Option<f32> {
         self.value.lock().ok().and_then(|v| *v)
+    }
+
+    /// 实际用的是哪种调光方式（写进启动日志，排查"条动了屏幕没变"时用）。
+    pub fn kind(&self) -> &'static str {
+        match self.kind.load(Ordering::Relaxed) {
+            1 => "笔记本内屏 WMI",
+            2 => "黑幕叠加",
+            _ => "未就绪",
+        }
+    }
+
+    /// 是否由界面线程直接下发（黑幕需要窗口句柄）。
+    pub fn is_overlay(&self) -> bool {
+        self.kind.load(Ordering::Relaxed) == 2
+    }
+
+    /// 最近一次下发是否成功；还没下发过时为 `None`。
+    pub fn last_set_ok(&self) -> Option<bool> {
+        match self.last_set.load(Ordering::Relaxed) {
+            1 => Some(true),
+            2 => Some(false),
+            _ => None,
+        }
+    }
+
+    /// 界面线程直接下发（黑幕）后调用：回写当前值与结果。
+    pub fn note_applied(&self, v: f32, ok: bool) {
+        if let Ok(mut g) = self.value.lock() {
+            *g = Some(v);
+        }
+        self.last_set
+            .store(if ok { 1 } else { 2 }, Ordering::Relaxed);
     }
 
     /// 请求把亮度调到 `v`（0~1）；连续请求会被合并，只下发最后一次。
@@ -83,75 +110,40 @@ impl BrightnessControl {
 enum Device {
     /// 笔记本内屏：WMI 读写真实背光亮度。
     Wmi(WmiBrightness),
-    /// 其它显示器：伽马斜坡软件调光。
-    Gamma(Gamma),
+    /// 其它显示器：黑幕叠加，由界面线程执行。
+    Overlay,
 }
 
 impl Device {
-    fn open() -> Option<Self> {
+    fn open() -> Self {
         if let Some(w) = open_wmi() {
             if w.get().is_some() {
-                return Some(Device::Wmi(w));
+                return Device::Wmi(w);
             }
         }
-        Gamma::open().map(Device::Gamma)
+        Device::Overlay
     }
 
+    fn kind(&self) -> u8 {
+        match self {
+            Device::Wmi(_) => 1,
+            Device::Overlay => 2,
+        }
+    }
+
+    /// `None` 表示这一项由界面线程执行。
     fn get(&self) -> Option<f32> {
         match self {
             Device::Wmi(w) => w.get(),
-            Device::Gamma(g) => g.get(),
+            Device::Overlay => None,
         }
     }
 
-    fn set(&self, v: f32) {
+    /// `None` 表示这一项由界面线程执行。
+    fn set(&self, v: f32) -> Option<bool> {
         match self {
-            Device::Wmi(w) => w.set(v),
-            Device::Gamma(g) => g.set(v),
-        }
-    }
-}
-
-/// 软件调光：按比例缩放整条伽马斜坡，100% 时就是系统默认的线性斜坡。
-struct Gamma {
-    dc: HDC,
-}
-
-impl Gamma {
-    fn open() -> Option<Self> {
-        let dc = unsafe { GetDC(null_mut()) };
-        if dc.is_null() { None } else { Some(Gamma { dc }) }
-    }
-
-    fn get(&self) -> Option<f32> {
-        let mut ramp: Ramp = unsafe { std::mem::zeroed() };
-        if unsafe { GetDeviceGammaRamp(self.dc, &mut ramp) } == 0 {
-            return None;
-        }
-        // 斜坡是按比例缩放的线性表：最高端输出 / 65535 就是当前亮度系数。
-        let top = ramp.red[255].max(ramp.green[255]).max(ramp.blue[255]) as f32;
-        Some((top / 65535.0).clamp(0.0, 1.0))
-    }
-
-    fn set(&self, v: f32) {
-        let k = v.clamp(MIN_GAMMA, 1.0);
-        let mut ramp: Ramp = unsafe { std::mem::zeroed() };
-        for i in 0..256 {
-            let value = ((i as f32 * 257.0 * k).round() as i32).clamp(0, 65535) as u16;
-            ramp.red[i] = value;
-            ramp.green[i] = value;
-            ramp.blue[i] = value;
-        }
-        unsafe {
-            SetDeviceGammaRamp(self.dc, &ramp);
-        }
-    }
-}
-
-impl Drop for Gamma {
-    fn drop(&mut self) {
-        unsafe {
-            ReleaseDC(null_mut(), self.dc);
+            Device::Wmi(w) => Some(w.set(v)),
+            Device::Overlay => None,
         }
     }
 }
@@ -190,12 +182,12 @@ impl WmiBrightness {
         Some((n / 100.0).clamp(0.0, 1.0))
     }
 
-    fn set(&self, v: f32) {
+    fn set(&self, v: f32) -> bool {
         let Ok(methods) = self.conn.get_object("WmiMonitorBrightnessMethods") else {
-            return;
+            return false;
         };
         let Ok(params) = methods.spawn_instance() else {
-            return;
+            return false;
         };
         let _ = params.put_property("InstanceName", Variant::String(self.instance.clone()));
         let _ = params.put_property("Timeout", Variant::UI4(1));
@@ -204,33 +196,44 @@ impl WmiBrightness {
             Variant::UI1((v * 100.0).round().clamp(0.0, 100.0) as u8),
         );
         let path = format!("WmiMonitorBrightnessMethods.InstanceName='{}'", self.instance);
-        let _ = self.conn.exec_method(path, "WmiSetBrightness", Some(&params));
+        self.conn
+            .exec_method(path, "WmiSetBrightness", Some(&params))
+            .is_ok()
     }
 }
 
-fn worker(value: Arc<Mutex<Option<f32>>>, pending: Arc<AtomicU32>, running: Arc<AtomicBool>) {
+fn worker(
+    value: Arc<Mutex<Option<f32>>>,
+    pending: Arc<AtomicU32>,
+    running: Arc<AtomicBool>,
+    kind: Arc<AtomicU8>,
+    last_set: Arc<AtomicU8>,
+) {
     let device = Device::open();
-    let publish = |v: Option<f32>| {
+    kind.store(device.kind(), Ordering::Relaxed);
+    let publish = |v: f32| {
         if let Ok(mut g) = value.lock() {
-            *g = v;
+            *g = Some(v);
         }
     };
-    if let Some(d) = device.as_ref() {
-        publish(d.get());
+    match device.get() {
+        Some(v) => publish(v),
+        // 黑幕没有可读回的亮度：以 100% 作为初始值，亮度条先满格显示。
+        None => publish(1.0),
     }
     let mut last_read = Instant::now();
     while running.load(Ordering::Relaxed) {
         let p = pending.swap(NONE, Ordering::AcqRel);
         if p != NONE {
             let v = (p as f32 / 1000.0).clamp(0.0, 1.0);
-            if let Some(d) = device.as_ref() {
-                d.set(v);
-                publish(Some(v));
+            if let Some(ok) = device.set(v) {
+                last_set.store(if ok { 1 } else { 2 }, Ordering::Relaxed);
+                publish(v);
             }
         } else if last_read.elapsed() >= READ_EVERY {
             last_read = Instant::now();
-            if let Some(d) = device.as_ref() {
-                publish(d.get());
+            if let Some(v) = device.get() {
+                publish(v);
             }
         }
         std::thread::sleep(Duration::from_millis(20));

@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use crate::Snapshot;
 use crate::util::fmt_bytes;
 
-use super::peaks::{Peaks, TIER_FRACTION};
+use super::peaks::Peaks;
 
 /// 波形条保留的采样列数。
 pub const WAVE_LEN: usize = 40;
@@ -65,10 +65,13 @@ fn tier_level(tier: u8) -> Level {
     }
 }
 
-/// 档位说明（写进波形的辅助文字里）：档1·10%量程 / 档2·50%量程 / 档3·100%量程。
+/// 档位说明（写进波形的辅助文字里）：档1 绿 / 档2 黄 / 档3 红。
 fn tier_label(tier: u8) -> String {
-    let pct = (TIER_FRACTION[(tier.clamp(1, 3) - 1) as usize] * 100.0).round() as u32;
-    format!("档{tier}·{pct}%量程")
+    match tier {
+        1 => "档1·绿".to_string(),
+        2 => "档2·黄".to_string(),
+        _ => "档3·红".to_string(),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -491,28 +494,54 @@ fn gb(bytes: u64) -> String {
     format!("{:.1} GB", bytes as f64 / 1_073_741_824.0)
 }
 
-/// 小窗里用的紧凑速率：12.3M、856K。
+/// 小窗里用的紧凑速率：12.3兆、856千。单位用汉字，不堆字母。
 fn compact_rate(bytes_per_sec: f64) -> String {
     let v = bytes_per_sec.max(0.0);
     if v >= 1_073_741_824.0 {
-        format!("{:.1}G", v / 1_073_741_824.0)
+        format!("{:.1}吉", v / 1_073_741_824.0)
     } else if v >= 1_048_576.0 {
-        format!("{:.1}M", v / 1_048_576.0)
+        format!("{:.1}兆", v / 1_048_576.0)
     } else if v >= 1024.0 {
-        format!("{:.0}K", v / 1024.0)
+        format!("{:.0}千", v / 1024.0)
     } else {
-        format!("{v:.0}B")
+        format!("{v:.0}字节")
     }
 }
 
-/// 流量统一用 MB、保留三位小数（1.234 MB / 0.027 MB）。窄条里空间有限，不带单位后缀。
-fn mb3(bytes_per_sec: f64) -> String {
-    format!("{:.3} MB", bytes_per_sec / 1_048_576.0)
+/// 磁盘速率：固定三位小数，基础单位兆字节；≥1024 兆字节升到吉字节。
+/// 低于 1 兆字节也写成 0.000 兆字节，不用千字节，量级一眼可辨。
+fn disk_rate(bytes_per_sec: f64) -> String {
+    let mb = bytes_per_sec.max(0.0) / 1_048_576.0;
+    if mb >= 1024.0 {
+        format!("{:.3} 吉字节/秒", mb / 1024.0)
+    } else {
+        format!("{mb:.3} 兆字节/秒")
+    }
 }
 
-/// 面板里的速率行：带上 "/s"，避免把"每秒多少"读成"总量"。
-fn mb3s(bytes_per_sec: f64) -> String {
-    format!("{:.3} MB/s", bytes_per_sec / 1_048_576.0)
+/// 网络速率：固定三位小数，基础单位千字节；≥1 兆字节升到兆字节。
+fn net_rate(bytes_per_sec: f64) -> String {
+    let kb = bytes_per_sec.max(0.0) / 1024.0;
+    if kb >= 1024.0 {
+        format!("{:.3} 兆字节/秒", kb / 1024.0)
+    } else {
+        format!("{kb:.3} 千字节/秒")
+    }
+}
+
+/// 窄条里的磁盘速率：三位小数 + 汉字单位（0.000兆 / 12.345兆）。
+fn mb3(bytes_per_sec: f64) -> String {
+    format!("{:.3}兆", bytes_per_sec.max(0.0) / 1_048_576.0)
+}
+
+/// 窄条里的网络速率：三位小数 + 汉字单位（0.123千 / 1.234兆）。
+fn kb3(bytes_per_sec: f64) -> String {
+    let kb = bytes_per_sec.max(0.0) / 1024.0;
+    if kb >= 1024.0 {
+        format!("{:.3}兆", kb / 1024.0)
+    } else {
+        format!("{kb:.3}千")
+    }
 }
 
 /// 最近约 1 秒的平均速率：0.3 秒一次的瞬时值抖动很大，显示时取最近几个采样的均值。
@@ -1051,7 +1080,7 @@ pub fn build_strip(s: &Snapshot, hist: &History, peaks: &mut Peaks) -> Vec<Strip
         StripCell {
             title: "网速".to_string(),
             proc_name: proc_label(top_net),
-            value: format!("↓{}\n↑{}", mb3(net_dn_avg), mb3(net_up_avg)),
+            value: format!("下载 {}\n上传 {}", kb3(net_dn_avg), kb3(net_up_avg)),
             peak_text: format!("峰 {}", compact_rate(net_peak_real)),
             detail: net_proc_detail,
             series: net_dn,
@@ -1141,7 +1170,7 @@ pub fn build_strip(s: &Snapshot, hist: &History, peaks: &mut Peaks) -> Vec<Strip
         StripCell {
             title: "磁盘".to_string(),
             proc_name: proc_label(top_disk),
-            value: format!("R{}\nW{}", mb3(disk_r_avg), mb3(disk_w_avg)),
+            value: format!("读取 {}\n写入 {}", mb3(disk_r_avg), mb3(disk_w_avg)),
             peak_text: format!("峰 {}", compact_rate(disk_peak_real)),
             detail: None,
             series: disk_r,
@@ -1500,15 +1529,14 @@ pub fn build(s: &Snapshot, extra: &mut Extra<'_>, hist: &History) -> Vec<Line> {
             p.volume_mounts.join(" ")
         };
         let model = short(p.model.as_deref().unwrap_or("物理盘"), 22);
-        let peak_label = if real_peak > 0.0 {
-            format!("峰值 {}", compact_rate(real_peak))
-        } else {
-            "峰值 —".to_string()
-        };
         let mut line = Line::channel(
             format!("盘{idx} · {mounts}"),
-            format!("R{} W{}", compact_rate(r_avg), compact_rate(w_avg)),
-            format!("{model} · {} · {peak_label}", tier_label(tier)),
+            format!("读取 {}  写入 {}", disk_rate(r_avg), disk_rate(w_avg)),
+            format!(
+                "{model} · {} · 峰值 {}",
+                tier_label(tier),
+                compact_rate(real_peak)
+            ),
             r_series,
             w_series,
             scale as f32,
@@ -1602,8 +1630,8 @@ pub fn build(s: &Snapshot, extra: &mut Extra<'_>, hist: &History) -> Vec<Line> {
     let net_level = tier_level(net_tier);
     let net_level2 = net_level;
     let mut l = Line::kv(
-        "速率 ↓下行 / ↑上行",
-        format!("↓{} ↑{}", mb3s(net_dn_avg), mb3s(net_up_avg)),
+        "实时速率",
+        format!("下行 {}  上行 {}", net_rate(net_dn_avg), net_rate(net_up_avg)),
     );
     l.side = true;
     out.push(l);
@@ -1633,18 +1661,14 @@ pub fn build(s: &Snapshot, extra: &mut Extra<'_>, hist: &History) -> Vec<Line> {
         let (scale, tier) = extra.peaks.observe_tiered(&peak_key, d_avg, u_avg);
         let real_peak = extra.peaks.peak_of(&peak_key);
         let label = format!("{} · {}", nic_kind(nic), short(&nic.name, 14));
-        let aux = if real_peak > 0.0 {
-            format!(
-                "{} · 本次开机峰值 {}",
-                tier_label(tier),
-                compact_rate(real_peak)
-            )
-        } else {
-            format!("{} · 本次开机峰值 —", tier_label(tier))
-        };
+        let aux = format!(
+            "{} · 峰值 {}",
+            tier_label(tier),
+            compact_rate(real_peak)
+        );
         let mut line = Line::channel(
             label,
-            format!("↓{} ↑{}", compact_rate(d_avg), compact_rate(u_avg)),
+            format!("下载 {}  上传 {}", net_rate(d_avg), net_rate(u_avg)),
             aux,
             d_series,
             u_series,
@@ -1656,19 +1680,11 @@ pub fn build(s: &Snapshot, extra: &mut Extra<'_>, hist: &History) -> Vec<Line> {
         line.speed = true;
         out.push(line);
     }
-    let peak_label = if extra.peaks.is_calibrating() {
-        format!(
-            "合计 · {} · 基准采样中 · 峰 {}",
-            tier_label(net_tier),
-            compact_rate(net_peak_real)
-        )
-    } else {
-        format!(
-            "合计 · {} · 峰 {}",
-            tier_label(net_tier),
-            compact_rate(net_peak_real)
-        )
-    };
+    let peak_label = format!(
+        "合计 · {} · 峰值 {}",
+        tier_label(net_tier),
+        compact_rate(net_peak_real)
+    );
     let mut l = Line::wave(peak_label, net_dn, net_peak);
     l.series2 = net_up;
     l.side = true;

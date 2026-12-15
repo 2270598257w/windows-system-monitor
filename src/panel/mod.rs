@@ -41,6 +41,7 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
     TH32CS_SNAPPROCESS,
 };
+use windows_sys::Win32::Graphics::Gdi::CreateSolidBrush;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows_sys::Win32::System::Threading::{
@@ -62,14 +63,15 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     IDC_ARROW, IDC_HAND, IDI_APPLICATION, IDYES, IsIconic, IsWindowVisible, LoadCursorW, LoadIconW,
     MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_TOPMOST, MB_YESNO, MF_SEPARATOR, MF_STRING, MSG,
     MSLLHOOKSTRUCT, PM_REMOVE, PeekMessageW, MessageBoxW, PostMessageW, PostQuitMessage,
-    RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA, SetWindowsHookExW,
-    SystemParametersInfoW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE,
-    SW_RESTORE, SW_SHOW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage,
-    UnhookWindowsHookEx, WNDCLASSEXW, WH_MOUSE_LL, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER, WM_QUIT,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
+    RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA, SetLayeredWindowAttributes,
+    SetWindowsHookExW, SystemParametersInfoW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW, SetCursor, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
+    TranslateMessage, UnhookWindowsHookEx, WNDCLASSEXW, WH_MOUSE_LL, WM_APP, WM_CLOSE, WM_COMMAND,
+    WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE,
+    WM_TIMER, WM_QUIT, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    WS_POPUP, LWA_ALPHA,
 };
 
 use crate::Snapshot;
@@ -99,6 +101,8 @@ const VOL_COLOR: (u8, u8, u8) = (0x4D, 0xA3, 0xFF);
 const BRIGHT_COLOR: (u8, u8, u8) = (0xFF, 0xD2, 0x4D);
 /// 边条的荧光晕强度（比面板文字更亮，保证有变化时一眼能看出来）。
 const VOL_GLOW: f32 = 1.9;
+/// 软件调光黑幕的最大不透明度（0~255）：最暗时也留一点亮度，不至于全黑。
+const DIM_MAX_ALPHA: f32 = 205.0;
 
 /// 鼠标钩子回调需要的 App 指针（只在界面线程上读写）。
 static HOOK_APP: AtomicPtr<App> = AtomicPtr::new(null_mut());
@@ -147,6 +151,8 @@ struct App {
     panel: HWND,
     vol: HWND,
     bright: HWND,
+    /// 软件调光用的全屏黑幕窗口（默认隐藏）。
+    dim: HWND,
     bat: HWND,
     pop: HWND,
     strip: HWND,
@@ -177,6 +183,12 @@ struct App {
     bright_level: f32,
     /// 亮度是否已经写过一次启动日志。
     bright_logged: bool,
+    /// 亮度下发结果是否已经记过日志（0 未记录，1 成功，2 失败）。
+    bright_set_logged: u8,
+    /// 提示框当前显示的文字与位置（文字没变时只挪窗口，不重画位图）。
+    pop_text: String,
+    pop_pos: (i32, i32),
+    pop_shown: bool,
     battery: Option<u8>,
     /// 正在拖动哪条边条：0 = 没有，1 = 音量，2 = 亮度。
     drag_target: u8,
@@ -232,6 +244,34 @@ unsafe fn create_window(ex: u32, x: i32, y: i32, w: i32, h: i32) -> HWND {
     )
 }
 
+/// 黑幕窗口：软件调光用。独立的窗口类（纯黑背景 + 默认窗口过程），
+/// 不参与面板的消息处理，鼠标点击全部穿透到下面的窗口。
+unsafe fn create_dim_window(w: i32, h: i32) -> HWND {
+    let class = wide_nul("SysMonDimWnd");
+    let hinst = GetModuleHandleW(null());
+    let mut wc: WNDCLASSEXW = std::mem::zeroed();
+    wc.cbSize = size_of::<WNDCLASSEXW>() as u32;
+    wc.lpfnWndProc = Some(DefWindowProcW);
+    wc.hInstance = hinst;
+    wc.hbrBackground = CreateSolidBrush(0);
+    wc.lpszClassName = class.as_ptr();
+    RegisterClassExW(&wc);
+    CreateWindowExW(
+        WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT,
+        class.as_ptr(),
+        null(),
+        WS_POPUP,
+        0,
+        0,
+        w,
+        h,
+        null_mut(),
+        null_mut(),
+        hinst,
+        null(),
+    )
+}
+
 /// 关闭已经在运行的面板实例，避免两个实例叠在一起显示旧数据。
 unsafe fn close_other_instances() {
     unsafe extern "system" fn cb(hwnd: HWND, _l: LPARAM) -> windows_sys::core::BOOL {
@@ -267,10 +307,15 @@ unsafe fn bright_core_width(app: &App) -> i32 {
 }
 
 /// 边条命中区宽度（像素），随屏幕高度自适应。
+/// 边条命中区宽度（像素），随屏幕高度自适应。
+/// 命中区必须盖住整条荧光晕（窗口宽度）再外扩一点：只按核心宽度算的话，
+/// 看着像条的地方会点不动。
 unsafe fn vol_hit_width(app: &App) -> i32 {
-    ((app.cfg.vol_hit_width as f32 * app.scale).round() as i32)
+    let k = app.scale;
+    ((app.cfg.vol_hit_width as f32 * k).round() as i32)
+        .max((VOL_WIN_W as f32 * k).round() as i32 + 4)
         .max(bar_core_width(app, true))
-        .max(8)
+        .max(18)
 }
 
 /// 命中哪条边条：1 = 音量（左边缘），2 = 亮度（右边缘），0 = 都不在。
@@ -380,7 +425,7 @@ unsafe fn layout(app: &mut App) {
     );
     app.bat_layer.resize(bat_x, bat_y, bat_w, th);
 
-    // 内侧窄条：贴在面板朝向屏幕中心的那一侧
+    // 内侧窄条：贴在面板朝向屏幕中心的那一侧；上下只占工作区，底边不会钻到任务栏下面。
     let strip_w = ((STRIP_W as f32 * k).round() as i32).max(48);
     let strip_x = match app.cfg.side {
         Side::Right => (panel_x - strip_w).max(0),
@@ -390,12 +435,12 @@ unsafe fn layout(app: &mut App) {
         app.strip,
         HWND_BOTTOM,
         strip_x,
-        0,
+        work.top,
         strip_w,
-        app.screen_h,
+        bar_h,
         SWP_NOACTIVATE | SWP_SHOWWINDOW,
     );
-    app.strip_layer.resize(strip_x, 0, strip_w, app.screen_h);
+    app.strip_layer.resize(strip_x, work.top, strip_w, bar_h);
 
     render_bars(app);
     render_all(app);
@@ -571,6 +616,25 @@ unsafe fn show_popup(app: &mut App, text: &str, x: i32, y: i32, color: (u8, u8, 
     let h = 30;
     let px = (x + 14).min(app.screen_w - w - 4).max(0);
     let py = (y + 14).min(app.work.bottom - h - 4).max(0);
+    // 文字没变就只挪窗口、不重画位图：鼠标在边条上移动时每个移动事件都重画一遍，
+    // 既卡又闪——这正是"挪上去卡顿闪烁"的根因。
+    if app.pop_shown && app.pop_text == text {
+        if (px - app.pop_pos.0).abs() >= 2 || (py - app.pop_pos.1).abs() >= 2 {
+            SetWindowPos(
+                app.pop,
+                HWND_TOPMOST,
+                px,
+                py,
+                w,
+                h,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            app.pop_layer.x = px;
+            app.pop_layer.y = py;
+            app.pop_pos = (px, py);
+        }
+        return;
+    }
     SetWindowPos(
         app.pop,
         HWND_TOPMOST,
@@ -588,10 +652,16 @@ unsafe fn show_popup(app: &mut App, text: &str, x: i32, y: i32, color: (u8, u8, 
         .text(text, 8, 0, w - 16, h, 255, render::Align::Center);
     app.pop_layer
         .present(1.0, 0.75, color, color, render::BAR2_RGB, VOL_GLOW);
+    app.pop_text = text.to_string();
+    app.pop_pos = (px, py);
+    app.pop_shown = true;
 }
 
 unsafe fn hide_popup(app: &mut App) {
-    ShowWindow(app.pop, SW_HIDE);
+    if app.pop_shown {
+        ShowWindow(app.pop, SW_HIDE);
+        app.pop_shown = false;
+    }
 }
 
 unsafe fn poll_devices(app: &mut App) -> bool {
@@ -618,14 +688,37 @@ unsafe fn poll_devices(app: &mut App) -> bool {
     }
 
     // 亮度由后台线程异步读取；拖动过程中以用户给的值为准，不被回读覆盖。
-    if let Some(v) = app.brightness.as_ref().and_then(|b| b.value()) {
+    let ready = app
+        .brightness
+        .as_ref()
+        .and_then(|b| b.value().map(|v| (v, b.kind())));
+    let set_ok = app.brightness.as_ref().and_then(|b| b.last_set_ok());
+    if let Some((v, kind)) = ready {
         if !app.bright_logged {
             app.bright_logged = true;
-            log_line(app, &format!("亮度控制已就绪（当前 {:.0}%）", v * 100.0));
+            log_line(
+                app,
+                &format!("亮度控制已就绪（当前 {:.0}% · {kind}）", v * 100.0),
+            );
         }
         if app.drag_target != 2 && (v - app.bright_level).abs() > 0.005 {
             app.bright_level = v;
             changed = true;
+        }
+    }
+    // 下发结果只记一次：条动了但屏幕没变时，一眼就能看出是显示器拒绝了还是根本没发出去。
+    if let Some(ok) = set_ok {
+        let code = if ok { 1 } else { 2 };
+        if app.bright_set_logged != code {
+            app.bright_set_logged = code;
+            log_line(
+                app,
+                if ok {
+                    "亮度下发成功"
+                } else {
+                    "亮度下发失败：显示器拒绝了这次设置"
+                },
+            );
         }
     }
     changed
@@ -707,15 +800,49 @@ unsafe fn set_volume(app: &mut App, v: f32) {
     render_panel(app);
 }
 
-/// 亮度只在后台线程下发（显示器 DDC/CI 很慢），这里只更新界面与目标值。
+/// 亮度只在后台线程下发（笔记本 WMI 很慢），这里只更新界面与目标值。
 unsafe fn set_brightness(app: &mut App, v: f32) {
     let v = v.clamp(0.0, 1.0);
     app.bright_level = v;
-    if let Some(b) = app.brightness.as_ref() {
+    let overlay = app
+        .brightness
+        .as_ref()
+        .map(|b| b.is_overlay())
+        .unwrap_or(false);
+    if overlay {
+        // 黑幕要窗口句柄，界面线程直接调：拖动时亮度是跟手的。
+        let ok = set_dim(app, v);
+        if let Some(b) = app.brightness.as_ref() {
+            b.note_applied(v, ok);
+        }
+    } else if let Some(b) = app.brightness.as_ref() {
         b.set(v);
     }
     log_line(app, &format!("设置亮度 {:.0}%", v * 100.0));
     render_bright(app);
+}
+
+/// 软件调光：按亮度调整全屏黑幕的透明度，100% 时直接隐藏黑幕。
+unsafe fn set_dim(app: &mut App, v: f32) -> bool {
+    if app.dim.is_null() {
+        return false;
+    }
+    let alpha = ((1.0 - v.clamp(0.0, 1.0)) * DIM_MAX_ALPHA).round() as u8;
+    if alpha == 0 {
+        ShowWindow(app.dim, SW_HIDE);
+        return true;
+    }
+    SetLayeredWindowAttributes(app.dim, 0, alpha, LWA_ALPHA);
+    SetWindowPos(
+        app.dim,
+        HWND_TOPMOST,
+        0,
+        0,
+        app.screen_w,
+        app.screen_h,
+        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+    );
+    true
 }
 
 /// 按屏幕纵坐标设置某条边条的值：1 = 音量，2 = 亮度。
@@ -1859,6 +1986,8 @@ pub fn run(mut cfg: PanelConfig, opts: RunOptions<'_>) -> Result<()> {
             STRIP_W,
             screen_h,
         );
+        // 软件调光用的全屏黑幕：创建后默认隐藏，亮度低于 100% 时才显示。
+        let dim = create_dim_window(screen_w, screen_h);
         if panel.is_null()
             || vol.is_null()
             || bright.is_null()
@@ -1910,6 +2039,7 @@ pub fn run(mut cfg: PanelConfig, opts: RunOptions<'_>) -> Result<()> {
             panel,
             vol,
             bright,
+            dim,
             bat,
             pop,
             strip,
@@ -1934,6 +2064,10 @@ pub fn run(mut cfg: PanelConfig, opts: RunOptions<'_>) -> Result<()> {
             brightness: Some(BrightnessControl::new()),
             bright_level: 0.0,
             bright_logged: false,
+            bright_set_logged: 0,
+            pop_text: String::new(),
+            pop_pos: (0, 0),
+            pop_shown: false,
             battery: None,
             drag_target: 0,
             hover_vol: false,

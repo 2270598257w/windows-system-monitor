@@ -1624,25 +1624,10 @@ pub fn draw_panel(
             LineKind::Channel => {
                 layer.select_font(fonts.normal);
                 let lh = fonts.line_height;
-                let value_w = ((avail_w as f32) * 0.30).round().max(82.0) as i32;
-                layer.text(
-                    &line.label,
-                    margin,
-                    y,
-                    avail_w - value_w - 6,
-                    lh,
-                    225,
-                    Align::Left,
-                );
-                layer.text(
-                    &line.value,
-                    margin + avail_w - value_w,
-                    y,
-                    value_w,
-                    lh,
-                    235,
-                    Align::Right,
-                );
+                // 名称独占一行，速率单独占一行并用最高亮度：这一块里最该被看见的就是速率。
+                layer.text(&line.label, margin, y, avail_w, lh, 225, Align::Left);
+                y += lh;
+                layer.text(&line.value, margin, y, avail_w, lh, 255, Align::Left);
                 y += lh;
                 layer.select_font(fonts.small);
                 layer.text(&line.aux, margin, y, avail_w, fonts.small_height, 145, Align::Left);
@@ -1985,7 +1970,8 @@ fn measure_height(fonts: &Fonts, lines: &[Line]) -> i32 {
             LineKind::Channel => {
                 let has_data = line.series.iter().rev().take(6).any(|v| *v > 0.0)
                     || line.series2.iter().rev().take(6).any(|v| *v > 0.0);
-                fonts.line_height
+                // 名称 + 速率两行，再加辅助说明与波形
+                fonts.line_height * 2
                     + fonts.small_height
                     + if has_data { fonts.wave_height } else { 0 }
             }

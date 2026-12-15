@@ -314,6 +314,14 @@ pub fn is_physical_channel(n: &NetInterface) -> bool {
     if n.status.as_deref() == Some("NotPresent") {
         return false;
     }
+    // 没插网线 / 未连接的适配器（Disconnected、LowerLayerDown）同样是永远 0 B/s 的空行，
+    // 只展示真正在用的通道（Up / Dormant）；拿不到状态的接口保持原样，避免误杀。
+    if !matches!(
+        n.status.as_deref(),
+        None | Some("Up") | Some("Dormant") | Some("Testing") | Some("Unknown")
+    ) {
+        return false;
+    }
     let text = format!(
         "{} {}",
         n.name,
@@ -703,9 +711,11 @@ pub fn collect(
                 .or_else(|| ip.and_then(|r| r.mac.clone()))
                 .or_else(|| m.and_then(|m| m.mac.clone())),
             ips: sys.map(|s| s.ips.clone()).unwrap_or_default(),
-            status: m
-                .and_then(|m| m.status.clone())
-                .or_else(|| ip.and_then(status_from_row)),
+            // 状态优先用 IP Helper 的 OperStatus（干净的 Up / Disconnected）；
+            // WMI 的 State 在部分驱动上是数字字符串（"2"），不能直接当状态用。
+            status: ip
+                .and_then(status_from_row)
+                .or_else(|| m.and_then(|m| m.status.clone())),
             is_physical: m.and_then(|m| m.is_physical),
             is_virtual: m.and_then(|m| m.is_virtual),
             if_type: ip.map(|r| r.if_type),
