@@ -256,14 +256,20 @@ pub fn open_path(path: &str) -> Result<(), String> {
 
 /// 直接启动一个程序（外部资源管理器）。
 pub fn launch_program(path: &str) -> Result<(), String> {
+    launch_program_args(path, "")
+}
+
+/// 启动一个程序并带上命令行参数（外部资源管理器定位到指定进程）。
+pub fn launch_program_args(path: &str, args: &str) -> Result<(), String> {
     let verb = wide_nul("open");
     let file = wide_nul(path);
+    let params = wide_nul(args);
     unsafe {
         let inst = ShellExecuteW(
             null_mut(),
             verb.as_ptr(),
             file.as_ptr(),
-            null(),
+            params.as_ptr(),
             null(),
             SW_SHOWNORMAL,
         );

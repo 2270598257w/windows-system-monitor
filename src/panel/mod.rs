@@ -17,11 +17,13 @@ pub use cleanup_ui::{
     window_pids as cleanup_window_pids_for_cli,
 };
 pub mod config;
+pub mod glow;
 pub mod lines;
 pub mod netprobe;
 pub mod peaks;
 pub mod power;
 pub mod render;
+pub mod spectrum;
 
 use std::collections::HashSet;
 use std::fs::File;
@@ -216,6 +218,10 @@ struct App {
     last_click: Option<(Instant, i32, i32)>,
     /// 上一次双击动作真正触发的时刻（防止系统补发的 DBLCLK 再触发一次）。
     last_dbl_trigger: Option<Instant>,
+    /// 屏幕边缘光带（跟随音频电平呼吸）；创建失败时为 None。
+    glow: Option<glow::Glow>,
+    /// 音频频谱采集器：有声音时才启动采集线程。
+    spectrum: spectrum::Spectrum,
     log: Option<File>,
     dump: Option<String>,
     dumped: bool,
@@ -984,7 +990,10 @@ unsafe fn open_proc_manager(app: *mut App, pid: u32, name: &str) {
     let mut hwnd = find_argus_window();
     if hwnd.is_none() {
         let result = match &argus {
-            Some(path) => power::launch_program(&path.to_string_lossy()),
+            // 带定位参数：补丁版 Argus 会直接跳到这个进程（未打补丁的版本会忽略它）。
+            Some(path) => {
+                power::launch_program_args(&path.to_string_lossy(), &format!("--reveal-pid {pid}"))
+            }
             None => power::launch_program("taskmgr.exe"),
         };
         if let Err(e) = result {
@@ -1843,6 +1852,15 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                 app.level = level;
                 render_vol(app);
             }
+            // 光带 + 频谱：有声音才开采集线程，静音 3 秒后停掉（空闲零开销）。
+            if level > 0.02 {
+                app.spectrum.start();
+            }
+            app.spectrum.stop_if_idle(level);
+            let bands = app.spectrum.bands();
+            if let Some(glow) = app.glow.as_mut() {
+                glow.update(app.level, bands.as_ref().map(|b| &b[..]));
+            }
 
             // 时钟：秒变化时重排整屏
             let sec = chrono::Local::now().format("%H:%M:%S").to_string();
@@ -2269,6 +2287,8 @@ pub fn run(mut cfg: PanelConfig, opts: RunOptions<'_>) -> Result<()> {
             STRIP_W,
             screen_h,
         );
+        // 屏幕边缘光带：先于黑幕创建，调光时黑幕盖在它上面，光带跟着屏幕一起变暗。
+        let glow = Some(glow::Glow::new(&work, cfg.bar_rgb()));
         // 软件调光用的全屏黑幕：创建后默认隐藏，亮度低于 100% 时才显示。
         let dim = create_dim_window(screen_w, screen_h);
         if panel.is_null()
@@ -2369,6 +2389,8 @@ pub fn run(mut cfg: PanelConfig, opts: RunOptions<'_>) -> Result<()> {
             hits_logged: false,
             last_click: None,
             last_dbl_trigger: None,
+            glow,
+            spectrum: spectrum::Spectrum::new(),
             log,
             dump: opts.dump.map(|p| p.to_string()),
             dumped: false,
