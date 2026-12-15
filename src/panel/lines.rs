@@ -123,6 +123,8 @@ pub enum Action {
     FxSpeed,
     FxOpen,
     FxClose,
+    /// 切换「当前积木」的配色。
+    FxPalette,
 }
 
 /// 右侧竖向波形小窗。

@@ -231,6 +231,8 @@ struct App {
     fx_layer: Option<Layer>,
     fx_layout: render::Layout,
     fx_open: bool,
+    /// 设置界面里「当前积木」（最后一次点过的方案），配色行改的就是它。
+    fx_current: u32,
     log: Option<File>,
     dump: Option<String>,
     dumped: bool,
@@ -918,6 +920,7 @@ fn action_name(a: Option<&Action>) -> &'static str {
         Some(Action::FxSpeed) => "特效速度",
         Some(Action::FxOpen) => "打开特效设置",
         Some(Action::FxClose) => "关闭特效设置",
+        Some(Action::FxPalette) => "积木配色",
     }
 }
 
@@ -1310,6 +1313,15 @@ unsafe fn render_fx_settings(app: &mut App) {
         };
         lines.push(Line::fx_row(*name, mark, Action::FxSelect(i as u32)));
     }
+    lines.push(Line::section("当前积木（点上面的方案切换）"));
+    const PALETTES: [&str; 5] = ["极光", "暖色", "冰蓝", "彩虹", "霓虹"];
+    let cur = app.fx_current.min(8) as usize;
+    let pal = app.cfg.fx_palette.get(cur).copied().unwrap_or(0).min(4) as usize;
+    lines.push(Line::fx_row(
+        format!("{} · 配色", NAMES[cur]),
+        PALETTES[pal],
+        Action::FxPalette,
+    ));
     lines.push(Line::section("参数"));
     lines.push(Line::fx_row(
         "强度",
@@ -1422,8 +1434,22 @@ unsafe fn handle_action(app: *mut App, action: Action) {
             }
             (*app).cfg.sanitize();
             (*app).cfg.save();
+            if kind < 9 {
+                (*app).fx_current = kind;
+            }
             log_line(&mut *app, &format!("特效开关位图 = {:010b}", (*app).cfg.fx_mask));
             render_fx_settings(&mut *app);
+        }
+        Action::FxPalette => {
+            let app = &mut *app;
+            let cur = app.fx_current.min(8) as usize;
+            if cur < app.cfg.fx_palette.len() {
+                let next = (app.cfg.fx_palette[cur] + 1) % 5;
+                app.cfg.fx_palette[cur] = next;
+            }
+            app.cfg.sanitize();
+            app.cfg.save();
+            render_fx_settings(app);
         }
         Action::FxIntensity => {
             (*app).cfg.fx_intensity = ((*app).cfg.fx_intensity + 1) % 3;
@@ -2001,6 +2027,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             app.fx.mask = app.cfg.fx_mask;
             app.fx.intensity = app.cfg.fx_intensity;
             app.fx.speed = app.cfg.fx_speed;
+            for (i, p) in app.cfg.fx_palette.iter().take(9).enumerate() {
+                app.fx.palettes[i] = *p;
+            }
             app.fx.render(app.level, bands_ref, 0.05);
             if let Some(glow) = app.glow.as_mut() {
                 if app.cfg.fx_mask & 1 != 0 {
@@ -2573,6 +2602,7 @@ pub fn run(mut cfg: PanelConfig, opts: RunOptions<'_>) -> Result<()> {
             fx_layer,
             fx_layout: render::Layout::default(),
             fx_open: false,
+            fx_current: 1,
             log,
             dump: opts.dump.map(|p| p.to_string()),
             dumped: false,

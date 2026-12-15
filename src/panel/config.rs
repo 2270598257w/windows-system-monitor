@@ -53,6 +53,8 @@ pub struct PanelConfig {
     pub fx_kind: u32,
     /// 特效开关位图：bit i = 方案 i 是否启用。可以多选叠加，0 表示全部关闭。
     pub fx_mask: u32,
+    /// 每块积木自己的配色编号（0=极光 1=暖色 2=冰蓝 3=彩虹 4=霓虹），共 9 项。
+    pub fx_palette: Vec<u8>,
     /// 特效强度档位：0=弱 1=中 2=强
     pub fx_intensity: u32,
     /// 特效速度档位：0=慢 1=中 2=快
@@ -81,6 +83,7 @@ impl Default for PanelConfig {
             lhm_path: None,
             fx_kind: 1,
             fx_mask: 0b10,
+            fx_palette: vec![0; 9],
             fx_intensity: 1,
             fx_speed: 1,
         }
@@ -153,6 +156,12 @@ impl PanelConfig {
         self.battery_thickness = self.battery_thickness.clamp(1, 32);
         self.fx_kind = self.fx_kind.min(9);
         self.fx_mask &= 0x3FF;
+        if self.fx_palette.len() < 9 {
+            self.fx_palette.resize(9, 0);
+        }
+        for p in &mut self.fx_palette {
+            *p = (*p).min(4);
+        }
         self.fx_intensity = self.fx_intensity.min(2);
         self.fx_speed = self.fx_speed.min(2);
     }

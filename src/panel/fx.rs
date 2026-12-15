@@ -8,6 +8,7 @@
 
 use std::mem::size_of;
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use windows_sys::Win32::Foundation::{HWND, POINT, RECT, SIZE};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -190,6 +191,8 @@ pub struct Fx {
     /// 特效开关位图：bit i = 方案 i 启用（bit 0 的极光光带由 glow.rs 负责）。
     /// 可以多选叠加；1~8 全部为 0 时不渲染。
     pub mask: u32,
+    /// 每块积木自己的配色编号（0~4）。
+    pub palettes: [u8; 9],
     pub intensity: u32,
     pub speed: u32,
     particles: Vec<Particle>,
@@ -204,9 +207,21 @@ fn next_rand(state: &mut u32) -> f32 {
     (*state >> 8) as f32 / 16_777_216.0
 }
 
-/// 位置 → 颜色：与边缘光带同一套极光渐变（中间青绿、两侧蓝紫）。
+/// 当前正在绘制的积木的配色编号（渲染循环按积木切换，绘制函数只读它）。
+static PALETTE: AtomicU8 = AtomicU8::new(0);
+
+/// 位置 → 颜色：按当前积木的配色取色（同一套位置渐变，换的是色相区间）。
+/// 0=极光（青绿→蓝紫） 1=暖色（橙→金） 2=冰蓝 3=彩虹 4=霓虹（紫→粉）
 fn hue_rgb(t: f32) -> (u8, u8, u8) {
-    hsv_to_rgb(150.0 + t.clamp(0.0, 1.0) * 135.0, 0.85, 1.0)
+    let t = t.clamp(0.0, 1.0);
+    let hue = match PALETTE.load(Ordering::Relaxed) {
+        0 => 150.0 + t * 135.0,
+        1 => 18.0 + t * 42.0,
+        2 => 188.0 + t * 42.0,
+        3 => (t * 360.0) % 360.0,
+        _ => 285.0 + t * 70.0,
+    };
+    hsv_to_rgb(hue, 0.85, 1.0)
 }
 
 /// 取某个位置（0 中间 ~ 1 两侧）的频段能量；没有频谱时退化为电平的一半。
@@ -513,6 +528,7 @@ impl Fx {
         Self {
             surface,
             mask,
+            palettes: [0; 9],
             intensity,
             speed,
             particles: Vec::new(),
@@ -544,6 +560,8 @@ impl Fx {
             if mask & (1 << kind) == 0 {
                 continue;
             }
+            // 每块积木用自己的配色：绘制函数只读这个全局量。
+            PALETTE.store(self.palettes[kind as usize], Ordering::Relaxed);
             match kind {
                 1 => draw_bars(surface, level, bands, gain),
                 2 => draw_wave(surface, level, bands, gain, phase),
