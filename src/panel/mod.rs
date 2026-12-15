@@ -1284,7 +1284,18 @@ unsafe fn render_fx_settings(app: &mut App) {
     let Some(layer) = app.fx_layer.as_mut() else {
         return;
     };
-    const NAMES: [&str; 6] = ["极光光带", "频谱柱", "声波曲线", "粒子流", "脉冲环", "关闭"];
+    const NAMES: [&str; 10] = [
+        "极光光带",
+        "频谱柱",
+        "声波曲线",
+        "粒子流",
+        "脉冲环",
+        "星空闪烁",
+        "液态波纹",
+        "极光幕布",
+        "律动方阵",
+        "关闭",
+    ];
     const LEVELS: [&str; 3] = ["弱", "中", "强"];
     const SPEEDS: [&str; 3] = ["慢", "中", "快"];
     let mut lines: Vec<Line> = Vec::with_capacity(12);
@@ -1335,7 +1346,7 @@ unsafe fn toggle_fx_settings(app: *mut App) {
         return;
     }
     let w = 360;
-    let h = 430;
+    let h = 520;
     let x = ((app.screen_w - w) / 2).max(0);
     let y = ((app.screen_h - h) / 3).max(0);
     if let Some(layer) = app.fx_layer.as_mut() {
@@ -1399,7 +1410,7 @@ unsafe fn handle_action(app: *mut App, action: Action) {
             }
         }
         Action::FxSelect(kind) => {
-            (*app).cfg.fx_kind = kind.min(5);
+            (*app).cfg.fx_kind = kind.min(9);
             (*app).cfg.sanitize();
             (*app).cfg.save();
             log_line(&mut *app, &format!("特效方案切换为 {kind}"));
@@ -2439,12 +2450,12 @@ pub fn run(mut cfg: PanelConfig, opts: RunOptions<'_>) -> Result<()> {
             0,
             0,
             360,
-            430,
+            520,
         );
         let fx_layer = if fx_win.is_null() {
             None
         } else {
-            Layer::new(fx_win, 0, 0, 360, 430)
+            Layer::new(fx_win, 0, 0, 360, 520)
         };
         // 软件调光用的全屏黑幕：创建后默认隐藏，亮度低于 100% 时才显示。
         let dim = create_dim_window(screen_w, screen_h);

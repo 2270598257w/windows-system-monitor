@@ -350,6 +350,121 @@ fn draw_rings(
     });
 }
 
+/// 星空闪烁：固定位置的星点，亮度按频段与相位闪烁，亮星带十字星芒。
+fn draw_starry(s: &mut Surface, level: f32, bands: Option<&[f32]>, gain: f32, phase: f32) {
+    let n = 260;
+    for i in 0..n {
+        let hx = hash(i * 2 + 1);
+        let hy = hash(i * 2 + 2);
+        let x = (hx * s.w as f32) as i32;
+        let y = (hy * s.h as f32 * 0.95) as i32;
+        let d = (x as f32 / s.w as f32 - 0.5).abs() * 2.0;
+        let v = band_at(bands, d, level);
+        let twinkle = (phase * (1.5 + hx * 3.0) + hx * 40.0).sin() * 0.5 + 0.5;
+        let a = (0.12 + 0.88 * v * twinkle) * gain;
+        let size = if hy > 0.9 {
+            3
+        } else if hy > 0.6 {
+            2
+        } else {
+            1
+        };
+        let color = hue_rgb(d);
+        s.rect(x, y, size, size, color, a);
+        if size >= 3 && a > 0.5 {
+            s.rect(x - 2, y, 7, 1, color, a * 0.35);
+            s.rect(x, y - 2, 1, 7, color, a * 0.35);
+        }
+    }
+}
+
+/// 位置哈希：星点位置固定，不随帧变化。
+fn hash(n: u32) -> f32 {
+    let mut x = n.wrapping_mul(0x9E37_79B9);
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x85EB_CA6B);
+    x ^= x >> 13;
+    (x & 0x00FF_FFFF) as f32 / 16_777_216.0
+}
+
+/// 液态波纹：三层不同速度的正弦叠加，振幅跟电平走。
+fn draw_ripple(s: &mut Surface, level: f32, bands: Option<&[f32]>, gain: f32, phase: f32) {
+    let n = 200;
+    let step = (s.w / n).max(1);
+    for layer in 0..3 {
+        let base = s.h as f32 * (0.74 - layer as f32 * 0.17);
+        let speed = 1.0 + layer as f32 * 0.6;
+        let mut prev = base;
+        for i in 0..=n {
+            let t = i as f32 / n as f32;
+            let d = (t - 0.5).abs() * 2.0;
+            let v = band_at(bands, d, level);
+            let wave = (t * (7.0 + layer as f32 * 3.0) + phase * speed).sin();
+            let y = base - (v * 0.5 + 0.12) * s.h as f32 * 0.5 * (0.6 + 0.4 * wave);
+            let x = (t * s.w as f32) as i32;
+            let color = hue_rgb((d + layer as f32 * 0.15).min(1.0));
+            let (y0, y1) = if y < prev { (y, prev) } else { (prev, y) };
+            let span = (y1 - y0) as i32 + 2;
+            let a = (0.75 - layer as f32 * 0.18) * gain;
+            s.rect(x, y0 as i32 - 6, step, span + 12, color, a * 0.14);
+            s.rect(x, y0 as i32 - 1, step, span, color, a);
+            prev = y;
+        }
+    }
+}
+
+/// 极光幕布：竖向光幕从上垂下，长度与亮度跟频段走，整体缓慢摆动。
+fn draw_curtain(s: &mut Surface, level: f32, bands: Option<&[f32]>, gain: f32, phase: f32) {
+    let step = 6;
+    let mut x = 0;
+    while x < s.w {
+        let t = x as f32 / s.w as f32;
+        let d = (t - 0.5).abs() * 2.0;
+        let v = band_at(bands, d, level);
+        let sway = (t * 5.0 + phase * 0.8).sin() * 14.0;
+        let len = ((0.25 + 0.75 * v) * s.h as f32 * 0.9) as i32;
+        let top = (s.h as f32 * 0.04 + sway).max(0.0) as i32;
+        let color = hue_rgb(d);
+        for seg in 0..6 {
+            let y0 = top + len * seg / 6;
+            let y1 = top + len * (seg + 1) / 6;
+            let a = (0.85 - seg as f32 * 0.13) * gain * (0.35 + 0.65 * v);
+            s.rect(x, y0, step - 1, (y1 - y0).max(1), color, a);
+        }
+        x += step;
+    }
+}
+
+/// 律动方阵：方块矩阵自下而上点亮，点亮高度就是频段能量。
+fn draw_matrix(s: &mut Surface, level: f32, bands: Option<&[f32]>, gain: f32, phase: f32) {
+    let cols = 40;
+    let rows = 12;
+    let cw = s.w as f32 / cols as f32;
+    let rh = s.h as f32 / rows as f32;
+    for c in 0..cols {
+        let d = (c as f32 - (cols as f32 - 1.0) / 2.0).abs() / ((cols - 1) as f32 / 2.0);
+        let v = band_at(bands, d, level);
+        let lit = v * rows as f32;
+        for r in 0..rows {
+            let k = (lit - r as f32).clamp(0.0, 1.0);
+            if k <= 0.02 {
+                continue;
+            }
+            let pulse = (phase * 2.0 + c as f32 * 0.3 + r as f32 * 0.5).sin() * 0.15 + 0.85;
+            let x = (c as f32 * cw) as i32 + 2;
+            let y = s.h - ((r + 1) as f32 * rh) as i32 + 2;
+            s.rect(
+                x,
+                y,
+                (cw - 4.0).max(1.0) as i32,
+                (rh - 4.0).max(1.0) as i32,
+                hue_rgb(d),
+                k * pulse * gain * 0.85,
+            );
+        }
+    }
+}
+
 impl Fx {
     /// 在工作区底部正中创建特效层（不创建窗口时返回空控制器）。
     pub unsafe fn new(work: &RECT, kind: u32, intensity: u32, speed: u32) -> Self {
@@ -413,19 +528,18 @@ impl Fx {
         let Some(surface) = self.surface.as_mut() else {
             return;
         };
-        if kind == 0 || kind == 5 || level < 0.012 {
+        if kind == 0 || kind == 9 || level < 0.012 {
             surface.hide();
             return;
         }
         let gain = [0.55, 0.8, 1.0][self.intensity.min(2) as usize];
         let speed = [0.6, 1.0, 1.6][self.speed.min(2) as usize];
+        self.phase += dt * speed * 1.5;
+        let phase = self.phase;
         surface.clear();
         match kind {
             1 => draw_bars(surface, level, bands, gain),
-            2 => {
-                self.phase += dt * speed * 1.5;
-                draw_wave(surface, level, bands, gain, self.phase);
-            }
+            2 => draw_wave(surface, level, bands, gain, phase),
             3 => draw_particles(
                 surface,
                 level,
@@ -445,6 +559,10 @@ impl Fx {
                 &mut self.last_level,
                 &mut self.seed,
             ),
+            5 => draw_starry(surface, level, bands, gain, phase),
+            6 => draw_ripple(surface, level, bands, gain, phase),
+            7 => draw_curtain(surface, level, bands, gain, phase),
+            8 => draw_matrix(surface, level, bands, gain, phase),
             _ => {}
         }
         surface.present();

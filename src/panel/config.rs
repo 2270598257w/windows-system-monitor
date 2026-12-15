@@ -48,7 +48,8 @@ pub struct PanelConfig {
     pub visible: bool,
     /// 可选：用户显式指定的 LibreHardwareMonitor.exe 路径。
     pub lhm_path: Option<String>,
-    /// 音频特效方案：0=极光光带 1=频谱柱 2=声波曲线 3=粒子流 4=脉冲环 5=关闭
+    /// 音频特效方案：0=极光光带 1=频谱柱 2=声波曲线 3=粒子流 4=脉冲环
+    /// 5=星空闪烁 6=液态波纹 7=极光幕布 8=律动方阵 9=关闭
     pub fx_kind: u32,
     /// 特效强度档位：0=弱 1=中 2=强
     pub fx_intensity: u32,
@@ -76,7 +77,7 @@ impl Default for PanelConfig {
             auto_fit: true,
             visible: true,
             lhm_path: None,
-            fx_kind: 0,
+            fx_kind: 1,
             fx_intensity: 1,
             fx_speed: 1,
         }
@@ -143,7 +144,7 @@ impl PanelConfig {
         self.vol_hover_width = self.vol_hover_width.clamp(1, 64);
         self.vol_hit_width = self.vol_hit_width.clamp(self.vol_hover_width, 128);
         self.battery_thickness = self.battery_thickness.clamp(1, 32);
-        self.fx_kind = self.fx_kind.min(5);
+        self.fx_kind = self.fx_kind.min(9);
         self.fx_intensity = self.fx_intensity.min(2);
         self.fx_speed = self.fx_speed.min(2);
     }
