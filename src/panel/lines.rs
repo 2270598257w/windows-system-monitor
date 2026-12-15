@@ -125,6 +125,10 @@ pub enum Action {
     FxClose,
     /// 切换「当前积木」的配色。
     FxPalette,
+    /// 切换「当前积木」的位置。
+    FxPlace,
+    /// 切换「当前积木」的尺寸。
+    FxSize,
 }
 
 /// 右侧竖向波形小窗。

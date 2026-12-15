@@ -90,11 +90,25 @@ impl Surface {
     }
 
     /// 加色混合一块矩形（预乘 ARGB，亮度与透明度一起累加并饱和）。
+    ///
+    /// 积木的「位置」与「尺寸」统一在这里做仿射变换：绘制函数只管按自己的
+    /// 画法输出，尺寸围绕基线缩放、位置决定基线落在特效层的哪一条水平线上。
     fn rect(&mut self, x: i32, y: i32, w: i32, h: i32, c: (u8, u8, u8), a: f32) {
         let a = a.clamp(0.0, 1.0);
         if a <= 0.004 || w <= 0 || h <= 0 {
             return;
         }
+        let k = [0.6f32, 1.0, 1.4][SIZE.load(Ordering::Relaxed).min(2) as usize];
+        let base = match PLACE.load(Ordering::Relaxed) {
+            1 => self.h as f32 * 0.55,
+            2 => self.h as f32 * 0.15,
+            _ => self.h as f32,
+        };
+        let cx = self.w as f32 / 2.0;
+        let x = (cx - (cx - x as f32) * k).floor() as i32;
+        let y = (base - (self.h as f32 - y as f32) * k).floor() as i32;
+        let w = (w as f32 * k).round().max(1.0) as i32;
+        let h = (h as f32 * k).round().max(1.0) as i32;
         let x0 = x.max(0);
         let y0 = y.max(0);
         let x1 = (x + w).min(self.w);
@@ -193,6 +207,10 @@ pub struct Fx {
     pub mask: u32,
     /// 每块积木自己的配色编号（0~4）。
     pub palettes: [u8; 9],
+    /// 每块积木的位置（0=底部 1=居中 2=顶部）。
+    pub places: [u8; 9],
+    /// 每块积木的尺寸（0=小 1=中 2=大）。
+    pub sizes: [u8; 9],
     pub intensity: u32,
     pub speed: u32,
     particles: Vec<Particle>,
@@ -209,6 +227,10 @@ fn next_rand(state: &mut u32) -> f32 {
 
 /// 当前正在绘制的积木的配色编号（渲染循环按积木切换，绘制函数只读它）。
 static PALETTE: AtomicU8 = AtomicU8::new(0);
+/// 当前积木的位置：0=底部 1=居中 2=顶部。
+static PLACE: AtomicU8 = AtomicU8::new(0);
+/// 当前积木的尺寸：0=小 1=中 2=大。
+static SIZE: AtomicU8 = AtomicU8::new(1);
 
 /// 位置 → 颜色：按当前积木的配色取色（同一套位置渐变，换的是色相区间）。
 /// 0=极光（青绿→蓝紫） 1=暖色（橙→金） 2=冰蓝 3=彩虹 4=霓虹（紫→粉）
@@ -529,6 +551,8 @@ impl Fx {
             surface,
             mask,
             palettes: [0; 9],
+            places: [0; 9],
+            sizes: [1; 9],
             intensity,
             speed,
             particles: Vec::new(),
@@ -560,8 +584,11 @@ impl Fx {
             if mask & (1 << kind) == 0 {
                 continue;
             }
-            // 每块积木用自己的配色：绘制函数只读这个全局量。
-            PALETTE.store(self.palettes[kind as usize], Ordering::Relaxed);
+            // 每块积木用自己的配色 / 位置 / 尺寸：绘制函数只读这三个全局量。
+            let i = kind as usize;
+            PALETTE.store(self.palettes[i], Ordering::Relaxed);
+            PLACE.store(self.places[i], Ordering::Relaxed);
+            SIZE.store(self.sizes[i], Ordering::Relaxed);
             match kind {
                 1 => draw_bars(surface, level, bands, gain),
                 2 => draw_wave(surface, level, bands, gain, phase),

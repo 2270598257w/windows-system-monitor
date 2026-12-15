@@ -55,6 +55,10 @@ pub struct PanelConfig {
     pub fx_mask: u32,
     /// 每块积木自己的配色编号（0=极光 1=暖色 2=冰蓝 3=彩虹 4=霓虹），共 9 项。
     pub fx_palette: Vec<u8>,
+    /// 每块积木的位置（0=底部 1=居中 2=顶部），共 9 项。
+    pub fx_place: Vec<u8>,
+    /// 每块积木的尺寸（0=小 1=中 2=大），共 9 项。
+    pub fx_size: Vec<u8>,
     /// 特效强度档位：0=弱 1=中 2=强
     pub fx_intensity: u32,
     /// 特效速度档位：0=慢 1=中 2=快
@@ -84,6 +88,8 @@ impl Default for PanelConfig {
             fx_kind: 1,
             fx_mask: 0b10,
             fx_palette: vec![0; 9],
+            fx_place: vec![0; 9],
+            fx_size: vec![1; 9],
             fx_intensity: 1,
             fx_speed: 1,
         }
@@ -161,6 +167,18 @@ impl PanelConfig {
         }
         for p in &mut self.fx_palette {
             *p = (*p).min(4);
+        }
+        if self.fx_place.len() < 9 {
+            self.fx_place.resize(9, 0);
+        }
+        for p in &mut self.fx_place {
+            *p = (*p).min(2);
+        }
+        if self.fx_size.len() < 9 {
+            self.fx_size.resize(9, 1);
+        }
+        for p in &mut self.fx_size {
+            *p = (*p).min(2);
         }
         self.fx_intensity = self.fx_intensity.min(2);
         self.fx_speed = self.fx_speed.min(2);

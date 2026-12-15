@@ -1,4 +1,4 @@
-﻿#![allow(unsafe_op_in_unsafe_fn)]
+#![allow(unsafe_op_in_unsafe_fn)]
 
 //! 桌面监控面板：半透明贴桌面显示、左侧 1 像素音量能量条、屏幕底部电池条。
 //!
@@ -921,6 +921,8 @@ fn action_name(a: Option<&Action>) -> &'static str {
         Some(Action::FxOpen) => "打开特效设置",
         Some(Action::FxClose) => "关闭特效设置",
         Some(Action::FxPalette) => "积木配色",
+        Some(Action::FxPlace) => "积木位置",
+        Some(Action::FxSize) => "积木尺寸",
     }
 }
 
@@ -1322,6 +1324,12 @@ unsafe fn render_fx_settings(app: &mut App) {
         PALETTES[pal],
         Action::FxPalette,
     ));
+    const PLACES: [&str; 3] = ["底部", "居中", "顶部"];
+    const SIZES: [&str; 3] = ["小", "中", "大"];
+    let place = app.cfg.fx_place.get(cur).copied().unwrap_or(0).min(2) as usize;
+    let size = app.cfg.fx_size.get(cur).copied().unwrap_or(1).min(2) as usize;
+    lines.push(Line::fx_row("位置", PLACES[place], Action::FxPlace));
+    lines.push(Line::fx_row("尺寸", SIZES[size], Action::FxSize));
     lines.push(Line::section("参数"));
     lines.push(Line::fx_row(
         "强度",
@@ -1360,7 +1368,7 @@ unsafe fn toggle_fx_settings(app: *mut App) {
         return;
     }
     let w = 360;
-    let h = 520;
+    let h = 580;
     let x = ((app.screen_w - w) / 2).max(0);
     let y = ((app.screen_h - h) / 3).max(0);
     if let Some(layer) = app.fx_layer.as_mut() {
@@ -1446,6 +1454,28 @@ unsafe fn handle_action(app: *mut App, action: Action) {
             if cur < app.cfg.fx_palette.len() {
                 let next = (app.cfg.fx_palette[cur] + 1) % 5;
                 app.cfg.fx_palette[cur] = next;
+            }
+            app.cfg.sanitize();
+            app.cfg.save();
+            render_fx_settings(app);
+        }
+        Action::FxPlace => {
+            let app = &mut *app;
+            let cur = app.fx_current.min(8) as usize;
+            if cur < app.cfg.fx_place.len() {
+                let next = (app.cfg.fx_place[cur] + 1) % 3;
+                app.cfg.fx_place[cur] = next;
+            }
+            app.cfg.sanitize();
+            app.cfg.save();
+            render_fx_settings(app);
+        }
+        Action::FxSize => {
+            let app = &mut *app;
+            let cur = app.fx_current.min(8) as usize;
+            if cur < app.cfg.fx_size.len() {
+                let next = (app.cfg.fx_size[cur] + 1) % 3;
+                app.cfg.fx_size[cur] = next;
             }
             app.cfg.sanitize();
             app.cfg.save();
@@ -2030,6 +2060,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             for (i, p) in app.cfg.fx_palette.iter().take(9).enumerate() {
                 app.fx.palettes[i] = *p;
             }
+            for (i, p) in app.cfg.fx_place.iter().take(9).enumerate() {
+                app.fx.places[i] = *p;
+            }
+            for (i, p) in app.cfg.fx_size.iter().take(9).enumerate() {
+                app.fx.sizes[i] = *p;
+            }
             app.fx.render(app.level, bands_ref, 0.05);
             if let Some(glow) = app.glow.as_mut() {
                 if app.cfg.fx_mask & 1 != 0 {
@@ -2488,12 +2524,12 @@ pub fn run(mut cfg: PanelConfig, opts: RunOptions<'_>) -> Result<()> {
             0,
             0,
             360,
-            520,
+            580,
         );
         let fx_layer = if fx_win.is_null() {
             None
         } else {
-            Layer::new(fx_win, 0, 0, 360, 520)
+            Layer::new(fx_win, 0, 0, 360, 580)
         };
         // 软件调光用的全屏黑幕：创建后默认隐藏，亮度低于 100% 时才显示。
         let dim = create_dim_window(screen_w, screen_h);
