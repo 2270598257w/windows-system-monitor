@@ -53,8 +53,17 @@ const CPU_WARN: f32 = 75.0;
 const CPU_CRIT: f32 = 92.0;
 const MEM_WARN: f32 = 85.0;
 const MEM_CRIT: f32 = 93.0;
-const DISK_LAT_WARN: f64 = 20.0;
-const DISK_LAT_CRIT: f64 = 50.0;
+/// SSD 的响应延迟门槛（毫秒）：正常只有零点几毫秒，超过 20 ms 已明显变慢。
+const SSD_LAT_WARN: f64 = 20.0;
+const SSD_LAT_CRIT: f64 = 50.0;
+/// 机械硬盘的响应延迟门槛（毫秒）：寻道本身就慢，正常写入十几毫秒很常见，
+/// 所以门槛比 SSD 高，并且要队列真的排起来才算"卡"。
+const HDD_LAT_WARN: f64 = 40.0;
+const HDD_LAT_CRIT: f64 = 90.0;
+/// 判断 TCP 重传是否算数的最小流量（B/s）与最小重传报文数（个/秒）：
+/// 重传率是"重传段 / 总发送段"，流量小时分母太小，几个报文就能算出百分之几。
+const NET_RETRANS_MIN_TRAFFIC: f64 = 512.0 * 1024.0;
+const NET_RETRANS_MIN_PPS: f64 = 10.0;
 const GPU_WARN: f32 = 90.0;
 const GPU_CRIT: f32 = 97.0;
 const VRAM_WARN: f32 = 0.95;
@@ -597,9 +606,12 @@ fn culprit_detail(apps: &[AppAgg], culprits: &[usize], fg_idx: Option<usize>) ->
             })
             .collect();
         s.push_str(&parts.join(" + "));
-        if let Some(exe) = apps[culprits[0]].exe.as_deref() {
-            s.push_str(" · ");
-            s.push_str(&ellipsis_mid(exe, 70));
+        // 两个程序时把各自的路径都带上（各自缩短一些），方便定位到底是哪两个。
+        for &i in culprits {
+            if let Some(exe) = apps[i].exe.as_deref() {
+                s.push_str(" · ");
+                s.push_str(&ellipsis_mid(exe, 44));
+            }
         }
     }
     if s.is_empty() {
@@ -657,13 +669,43 @@ pub fn compose(snap: &Snapshot, frame_interval_ms: f64) -> Caption {
 
     let cpu = snap.cpu.usage_percent.max(0.0);
     let mem = snap.memory.load_percent as f32;
+    // 逐块物理盘按介质类型（HDD / SSD）分别判定，取最严重的那块盘的数据来讲。
     let mut disk_lat = 0.0f64;
     let mut disk_q = 0.0f64;
     let mut disk_busy = 0.0f64;
+    let mut disk_level = 0u8;
     for p in &snap.disks.physical {
-        disk_lat = disk_lat.max(p.io.avg_transfer_ms.unwrap_or(0.0));
-        disk_q = disk_q.max(p.io.avg_queue_length.unwrap_or(0.0));
-        disk_busy = disk_busy.max(p.io.percent_busy.unwrap_or(0.0));
+        let lat = p.io.avg_transfer_ms.unwrap_or(0.0);
+        let q = p.io.avg_queue_length.unwrap_or(0.0);
+        let busy = p.io.percent_busy.unwrap_or(0.0);
+        let hdd = p
+            .media_type
+            .as_deref()
+            .is_some_and(|m| m.eq_ignore_ascii_case("HDD"));
+        let (warn, crit) = if hdd {
+            (
+                lat >= HDD_LAT_WARN || (q >= 3.0 && lat >= 20.0),
+                lat >= HDD_LAT_CRIT || (q >= 8.0 && lat >= 40.0),
+            )
+        } else {
+            (
+                lat >= SSD_LAT_WARN || (q >= 4.0 && lat >= 10.0) || (busy >= 95.0 && lat >= 10.0),
+                lat >= SSD_LAT_CRIT || (q >= 8.0 && lat >= 20.0),
+            )
+        };
+        let level = if crit {
+            2
+        } else if warn {
+            1
+        } else {
+            0
+        };
+        if level > disk_level || (level == disk_level && lat > disk_lat) {
+            disk_level = level;
+            disk_lat = lat;
+            disk_q = q;
+            disk_busy = busy;
+        }
     }
     let mut gpu = 0.0f32;
     let mut vram = 0.0f32;
@@ -677,11 +719,11 @@ pub fn compose(snap: &Snapshot, frame_interval_ms: f64) -> Caption {
     }
     let retrans = snap.perf.tcp_retransmit_ratio.unwrap_or(0.0);
     let net_total = snap.network.total_rx_bytes_per_sec + snap.network.total_tx_bytes_per_sec;
-    // 重传率要有足够流量才有意义：小流量下几个报文重传就能算出百分之几，
-    // 属于统计噪声，不能据此说"网络慢"。
+    let retrans_pps = snap.perf.tcp_retransmits_per_sec.unwrap_or(0.0);
+    // 重传率要有足够流量、且每秒真的丢了不少报文才算数；否则只是统计噪声。
     let retrans_active = retrans >= NET_RETRANS_WARN
-        && (net_total >= 128.0 * 1024.0
-            || snap.perf.tcp_retransmits_per_sec.unwrap_or(0.0) >= 30.0);
+        && net_total >= NET_RETRANS_MIN_TRAFFIC
+        && retrans_pps >= NET_RETRANS_MIN_PPS;
     let net_lat = snap.net_quality.internet_latency_ms.unwrap_or(0.0);
     let wifi = snap.net_quality.wifi_signal_dbm;
     let dpc = snap.perf.dpc_time_percent.unwrap_or(0.0);
@@ -714,10 +756,8 @@ pub fn compose(snap: &Snapshot, frame_interval_ms: f64) -> Caption {
     let mem_warn = mem >= MEM_WARN;
     // 磁盘是否真"卡"看响应延迟：SSD 高忙但延迟几毫秒其实无感；
     // 队列长、利用率高只有在延迟也被抬高时才算数。
-    let disk_crit = disk_lat >= DISK_LAT_CRIT || (disk_q >= 8.0 && disk_lat >= 20.0);
-    let disk_warn = disk_lat >= DISK_LAT_WARN
-        || (disk_q >= 4.0 && disk_lat >= 10.0)
-        || (disk_busy >= 95.0 && disk_lat >= 10.0);
+    let disk_crit = disk_level >= 2;
+    let disk_warn = disk_level >= 1;
     let gpu_crit = gpu >= GPU_CRIT || (vram >= VRAM_CRIT && gpu >= 60.0);
     let gpu_warn = gpu >= GPU_WARN || (vram >= VRAM_WARN && gpu >= 30.0);
     let net_crit = (retrans_active && retrans >= NET_RETRANS_CRIT)
@@ -838,14 +878,33 @@ fn cpu_caption(ctx: &Ctx, culprits: &[usize], crit: bool, prio: u32) -> Caption 
     let sev = if crit { 2 } else { 1 };
     let tag = "CPU";
     let mut body: Vec<Run> = Vec::new();
-    let mut key_names: Vec<String> = Vec::new();
+    let key_names: Vec<String> = culprits.iter().map(|&i| prog_label(&ctx.apps[i])).collect();
+    let culprit_sum: f32 = culprits.iter().map(|&i| ctx.apps[i].cpu).sum();
+    // 前两名加起来还不到总占用的三成：说明是很多程序一起分摊的，
+    // 不能把整台机器的高占用说成是一两个程序造成的。
+    let dispersed = !culprits.is_empty() && culprit_sum < ctx.cpu * 0.35;
     if culprits.is_empty() {
         body.push(r_main("CPU 占用偏高（"));
         body.push(r_metric(pct(ctx.cpu)));
         body.push(r_main("），正在确认是哪个程序"));
+    } else if dispersed {
+        body.push(r_main("CPU 占用 "));
+        body.push(r_metric(pct(ctx.cpu)));
+        body.push(r_main(" 偏高："));
+        for (k, &i) in culprits.iter().enumerate() {
+            if k > 0 {
+                body.push(r_main("、"));
+            }
+            let a = &ctx.apps[i];
+            body.push(r_prog(format!("「{}」", prog_label(a))));
+            body.push(r_main("占 "));
+            body.push(r_metric(pct(a.cpu)));
+        }
+        body.push(r_main("，其余 "));
+        body.push(r_metric(pct((ctx.cpu - culprit_sum).max(0.0))));
+        body.push(r_main(" 分散在多个程序里"));
     } else if culprits.len() == 1 {
         let a = &ctx.apps[culprits[0]];
-        key_names.push(prog_label(a));
         let fg = ctx.fg_idx == Some(culprits[0]);
         if fg {
             body.push(r_main("你正在使用的"));
@@ -867,8 +926,6 @@ fn cpu_caption(ctx: &Ctx, culprits: &[usize], crit: bool, prio: u32) -> Caption 
     } else {
         let a = &ctx.apps[culprits[0]];
         let b = &ctx.apps[culprits[1]];
-        key_names.push(prog_label(a));
-        key_names.push(prog_label(b));
         let fg_in = ctx.fg_idx.is_some_and(|f| culprits.contains(&f));
         if fg_in {
             body.push(r_main("你正在使用的"));
@@ -892,14 +949,33 @@ fn mem_caption(ctx: &Ctx, culprits: &[usize], crit: bool, prio: u32) -> Caption 
     let sev = if crit { 2 } else { 1 };
     let tag = "内存";
     let mut body: Vec<Run> = Vec::new();
-    let mut key_names: Vec<String> = Vec::new();
+    let key_names: Vec<String> = culprits.iter().map(|&i| prog_label(&ctx.apps[i])).collect();
+    let used_bytes = (ctx.mem_total as f64 * ctx.mem as f64 / 100.0).max(0.0);
+    let culprit_sum: u64 = culprits.iter().map(|&i| ctx.apps[i].mem).sum();
+    // 同样：前两名加起来不到已用内存的三成，说明内存分散在很多程序里。
+    let dispersed = !culprits.is_empty() && (culprit_sum as f64) < used_bytes * 0.35;
     if culprits.is_empty() {
         body.push(r_main("内存使用率已达 "));
         body.push(r_metric(pct(ctx.mem)));
         body.push(r_main("，正在确认是哪个程序"));
+    } else if dispersed {
+        body.push(r_main("内存使用率已达 "));
+        body.push(r_metric(pct(ctx.mem)));
+        body.push(r_main("："));
+        for (k, &i) in culprits.iter().enumerate() {
+            if k > 0 {
+                body.push(r_main("、"));
+            }
+            let a = &ctx.apps[i];
+            body.push(r_prog(format!("「{}」", prog_label(a))));
+            body.push(r_main("占 "));
+            body.push(r_metric(fmt_ram(a.mem)));
+        }
+        body.push(r_main("，其余 "));
+        body.push(r_metric(fmt_ram((used_bytes - culprit_sum as f64).max(0.0) as u64)));
+        body.push(r_main(" 分散在多个程序里"));
     } else if culprits.len() == 1 {
         let a = &ctx.apps[culprits[0]];
-        key_names.push(prog_label(a));
         if ctx.fg_idx == Some(culprits[0]) {
             body.push(r_main("你正在使用的"));
         }
@@ -922,8 +998,6 @@ fn mem_caption(ctx: &Ctx, culprits: &[usize], crit: bool, prio: u32) -> Caption 
     } else {
         let a = &ctx.apps[culprits[0]];
         let b = &ctx.apps[culprits[1]];
-        key_names.push(prog_label(a));
-        key_names.push(prog_label(b));
         body.push(r_prog(format!("「{}」", prog_label(a))));
         body.push(r_main("和"));
         body.push(r_prog(format!("「{}」", prog_label(b))));
@@ -1010,7 +1084,12 @@ fn disk_caption(ctx: &Ctx, culprits: &[usize], crit: bool, prio: u32) -> Caption
         let a = &ctx.apps[i];
         key_names.push(prog_label(a));
         body.push(r_prog(format!("「{}」", prog_label(a))));
-        body.push(r_main("正在大量读写磁盘（"));
+        // 只有达到 10 MB/s 才称得上"大量读写"，几 MB/s 的普通写入别夸大。
+        if a.disk >= 10.0 * 1024.0 * 1024.0 {
+            body.push(r_main("正在大量读写磁盘（"));
+        } else {
+            body.push(r_main("正在读写磁盘（"));
+        }
         body.push(r_metric(fmt_rate(a.disk)));
         body.push(r_main("）"));
         if let Some(act) = activity(&a.key) {
@@ -1034,21 +1113,38 @@ fn gpu_caption(ctx: &Ctx, culprits: &[usize], crit: bool, prio: u32) -> Caption 
     let sev = if crit { 2 } else { 1 };
     let mut body: Vec<Run> = Vec::new();
     let mut key_names: Vec<String> = Vec::new();
+    // 触发原因分两种：GPU 算力吃满（掉帧）与显存快用满（新开程序卡顿），措辞要区分开。
+    let gpu_busy = ctx.gpu >= GPU_WARN;
     if let Some(&i) = culprits.first() {
         let a = &ctx.apps[i];
         key_names.push(prog_label(a));
         body.push(r_prog(format!("「{}」", prog_label(a))));
-        body.push(r_main("占满显卡（GPU "));
-        body.push(r_metric(pct(ctx.gpu)));
-        if ctx.vram >= 0.5 {
-            body.push(r_main(" · 显存 "));
+        if gpu_busy {
+            body.push(r_main("占用显卡 "));
+            body.push(r_metric(pct(ctx.gpu)));
+            if ctx.vram >= 0.5 {
+                body.push(r_main("（显存 "));
+                body.push(r_metric(pct(ctx.vram * 100.0)));
+                body.push(r_main("）"));
+            }
+            body.push(r_main("，画面会掉帧"));
+        } else {
+            body.push(r_main("占用了 "));
             body.push(r_metric(pct(ctx.vram * 100.0)));
+            body.push(r_main(" 显存（GPU "));
+            body.push(r_metric(pct(ctx.gpu)));
+            body.push(r_main("），显存快满了，新开程序可能卡顿"));
         }
-        body.push(r_main("），画面会掉帧"));
-    } else {
+    } else if gpu_busy {
         body.push(r_main("显卡占用 "));
         body.push(r_metric(pct(ctx.gpu)));
         body.push(r_main("，画面可能掉帧"));
+    } else {
+        body.push(r_main("显存占用已达 "));
+        body.push(r_metric(pct(ctx.vram * 100.0)));
+        body.push(r_main("（GPU "));
+        body.push(r_metric(pct(ctx.gpu)));
+        body.push(r_main("），显存快满了，新开程序可能卡顿"));
     }
     let key = format!("gpu::{}", key_names.join("+"));
     let detail = append_detail(
@@ -1815,6 +1911,7 @@ mod tests {
     fn retrans_ignored_when_traffic_is_tiny() {
         let mut s = base();
         s.perf.tcp_retransmit_ratio = Some(0.09);
+        s.perf.tcp_retransmits_per_sec = Some(30.0);
         s.network.total_rx_bytes_per_sec = 500.0;
         s.network.total_tx_bytes_per_sec = 200.0;
         let c = compose(&s, 50.0);
@@ -1824,6 +1921,113 @@ mod tests {
         let c = compose(&s, 50.0);
         assert_eq!(c.tag, "网络");
         assert!(c.plain.contains("TCP 重传率 9.0%"), "{}", c.plain);
+    }
+
+    #[test]
+    fn retrans_noise_at_moderate_traffic_is_ignored() {
+        // 只有一两百 KB/s 的流量、每秒只重传三个报文时，2.2% 的重传率没有意义。
+        let mut s = base();
+        s.perf.tcp_retransmit_ratio = Some(0.022);
+        s.perf.tcp_retransmits_per_sec = Some(3.0);
+        s.network.total_rx_bytes_per_sec = 190.0 * 1024.0;
+        s.network.total_tx_bytes_per_sec = 10.0 * 1024.0;
+        let c = compose(&s, 50.0);
+        assert_ne!(c.tag, "网络", "{}", c.plain);
+    }
+
+    #[test]
+    fn retrans_with_real_loss_is_reported() {
+        let mut s = base();
+        s.perf.tcp_retransmit_ratio = Some(0.06);
+        s.perf.tcp_retransmits_per_sec = Some(40.0);
+        s.network.total_rx_bytes_per_sec = 6.0 * 1024.0 * 1024.0;
+        let c = compose(&s, 50.0);
+        assert_eq!(c.tag, "网络");
+        assert!(c.plain.contains("TCP 重传率 6.0%"), "{}", c.plain);
+    }
+
+    #[test]
+    fn cpu_dispersed_load_is_described_as_spread() {
+        // 总占用 92%，但最高的两个程序只占 17%：不能说成它们"最吃 CPU"。
+        let mut s = base();
+        s.cpu.usage_percent = 92.0;
+        s.usage.dynamic.all_processes = vec![
+            proc("llama-server.exe", Some(r"C:\AI\llama-server.exe"), 9.0, 800),
+            proc("chrome.exe", Some(r"C:\Program Files\Chrome\chrome.exe"), 8.0, 600),
+        ];
+        let c = compose(&s, 50.0);
+        assert_eq!(c.tag, "CPU");
+        assert!(c.plain.contains("CPU 占用 92% 偏高"), "{}", c.plain);
+        assert!(c.plain.contains("其余 75% 分散在多个程序里"), "{}", c.plain);
+        assert!(!c.plain.contains("最吃 CPU"), "{}", c.plain);
+    }
+
+    #[test]
+    fn memory_dispersed_usage_is_described_as_spread() {
+        let mut s = base();
+        s.memory.load_percent = 90;
+        s.usage.dynamic.all_processes = vec![
+            proc("chrome.exe", Some(r"C:\Program Files\Chrome\chrome.exe"), 2.0, 4000),
+            proc("code.exe", Some(r"C:\Program Files\Code\Code.exe"), 1.0, 3000),
+        ];
+        let c = compose(&s, 50.0);
+        assert_eq!(c.tag, "内存");
+        assert!(c.plain.contains("内存使用率已达 90%"), "{}", c.plain);
+        assert!(c.plain.contains("其余"), "{}", c.plain);
+        assert!(c.plain.contains("分散在多个程序里"), "{}", c.plain);
+    }
+
+    #[test]
+    fn hdd_normal_write_is_not_flagged_but_queueing_is() {
+        let mut s = base();
+        let mut io = DiskIo::default();
+        io.avg_transfer_ms = Some(29.0);
+        io.avg_queue_length = Some(0.7);
+        io.percent_busy = Some(70.0);
+        s.disks = DiskInfo {
+            physical: vec![PhysicalDisk {
+                media_type: Some("HDD".into()),
+                io,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut p = proc("Trae CN.exe", Some(r"C:\Trae\Trae CN.exe"), 2.0, 300);
+        p.disk_write_bytes_per_sec = 2.2 * 1024.0 * 1024.0;
+        s.usage.dynamic.all_processes = vec![p];
+        let c = compose(&s, 50.0);
+        assert_ne!(c.tag, "磁盘", "{}", c.plain);
+
+        // 队列排到 29、响应 22 ms 才算真的卡；并且 8.5 MB/s 不该写成"大量读写"。
+        let mut io = DiskIo::default();
+        io.avg_transfer_ms = Some(22.0);
+        io.avg_queue_length = Some(29.4);
+        io.percent_busy = Some(100.0);
+        s.disks.physical[0].io = io;
+        let mut p = proc("Trae CN.exe", Some(r"C:\Trae\Trae CN.exe"), 2.0, 300);
+        p.disk_write_bytes_per_sec = 8.5 * 1024.0 * 1024.0;
+        s.usage.dynamic.all_processes = vec![p];
+        let c = compose(&s, 50.0);
+        assert_eq!(c.tag, "磁盘");
+        assert!(c.plain.contains("正在读写磁盘"), "{}", c.plain);
+        assert!(!c.plain.contains("大量读写"), "{}", c.plain);
+    }
+
+    #[test]
+    fn gpu_vram_pressure_without_full_gpu() {
+        let mut s = base();
+        let mut g = crate::gpu::GpuInfo::default();
+        g.gpu_usage_percent = Some(67);
+        g.vram_used_bytes = Some(7800 * 1024 * 1024);
+        g.vram_total_bytes = Some(8192 * 1024 * 1024);
+        s.gpus.devices = vec![g];
+        let mut p = proc("llama-server.exe", Some(r"C:\AI\llama-server.exe"), 5.0, 800);
+        p.gpu_usage_percent = Some(60.0);
+        s.usage.dynamic.all_processes = vec![p];
+        let c = compose(&s, 50.0);
+        assert_eq!(c.tag, "显卡");
+        assert!(c.plain.contains("显存快满了"), "{}", c.plain);
+        assert!(!c.plain.contains("画面会掉帧"), "{}", c.plain);
     }
 
     #[test]
