@@ -544,6 +544,59 @@ pub fn collect_dynamic(
     info
 }
 
+/// 把 GPU 列表中逐进程的专用显存占用回填到进程列表，并重建显存/GPU 榜单。
+pub fn apply_gpu_memory(dynamic: &mut UsageDynamic, gpus: &crate::gpu::GpuList, top_n: usize) {
+    let mut by_pid: HashMap<u32, u64> = HashMap::new();
+    for dev in &gpus.devices {
+        for p in &dev.processes {
+            if let Some(bytes) = p.used_memory_bytes {
+                if bytes > 0 {
+                    let e = by_pid.entry(p.pid).or_insert(0);
+                    if bytes > *e {
+                        *e = bytes;
+                    }
+                }
+            }
+        }
+    }
+    if by_pid.is_empty() {
+        return;
+    }
+    for p in &mut dynamic.all_processes {
+        if let Some(&bytes) = by_pid.get(&p.pid) {
+            p.gpu_memory_bytes = Some(p.gpu_memory_bytes.unwrap_or(0).max(bytes));
+        }
+    }
+    // 重建与 GPU 相关的榜单（不动 all_processes 的 CPU 排序）
+    let mut gpu_sorted: Vec<ProcessBrief> = dynamic.all_processes.clone();
+    gpu_sorted.sort_by(|a, b| {
+        let ga = a.gpu_usage_percent.unwrap_or(0.0);
+        let gb = b.gpu_usage_percent.unwrap_or(0.0);
+        gb.partial_cmp(&ga)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| {
+                b.gpu_memory_bytes
+                    .unwrap_or(0)
+                    .cmp(&a.gpu_memory_bytes.unwrap_or(0))
+            })
+    });
+    dynamic.top_gpu_processes = gpu_sorted.iter().take(top_n).cloned().collect();
+    let mut proc_mem: Vec<ProcessBrief> = dynamic
+        .all_processes
+        .iter()
+        .filter(|p| {
+            p.gpu_memory_bytes.unwrap_or(0) > 0 || p.gpu_usage_percent.unwrap_or(0.0) > 0.0
+        })
+        .cloned()
+        .collect();
+    proc_mem.sort_by(|a, b| {
+        b.gpu_memory_bytes
+            .unwrap_or(0)
+            .cmp(&a.gpu_memory_bytes.unwrap_or(0))
+    });
+    dynamic.gpu_processes = proc_mem;
+}
+
 /// 快速枚举拥有 Established TCP 连接的 PID（IP Helper，不走 WMI）。
 /// 面板用它替代每 10 秒一次、可能耗时数秒的 `MSFT_NetTCPConnection` 查询。
 pub fn fast_tcp_pids() -> std::collections::HashSet<u32> {

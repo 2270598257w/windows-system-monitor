@@ -17,6 +17,7 @@ pub use cleanup_ui::{
     window_pids as cleanup_window_pids_for_cli,
 };
 pub mod config;
+pub mod freeze;
 pub mod fx;
 pub mod glow;
 pub mod lines;
@@ -921,6 +922,8 @@ fn action_name(a: Option<&Action>) -> &'static str {
         Some(Action::Sleep) => "睡眠",
         Some(Action::MonitorOff) => "关屏",
         Some(Action::Cleanup) => "清理",
+        Some(Action::ToggleFreezeAll) => "整机冻结/解冻",
+        Some(Action::ToggleFreezeProc { .. }) => "冻结/解冻程序",
         Some(Action::OpenDisk(_)) => "打开磁盘",
         Some(Action::OpenProcManager { .. }) => "打开资源管理器",
         Some(Action::ForceKill { .. }) => "强制关闭",
@@ -1509,6 +1512,49 @@ unsafe fn handle_action(app: *mut App, action: Action) {
             start_time_unix,
         } => force_kill_process(app, pid, &name, path.as_deref(), start_time_unix),
         Action::Cleanup => run_cleanup(app),
+        Action::ToggleFreezeAll => {
+            let was = freeze::global_frozen();
+            let (ok, errs) = if was {
+                freeze::unfreeze_all()
+            } else {
+                freeze::freeze_all()
+            };
+            let verb = if was {
+                "已解冻全部程序"
+            } else {
+                "已冻结整台电脑的其它程序"
+            };
+            let suffix = if errs.is_empty() {
+                String::new()
+            } else {
+                format!("；部分失败：{errs}")
+            };
+            log_line(&mut *app, &format!("{verb}（{ok} 个进程{suffix}）"));
+            (*app).subtitle.redraw();
+            rebuild_lines(&mut *app);
+            render_panel(&mut *app);
+        }
+        Action::ToggleFreezeProc { pid, name } => {
+            let was = freeze::is_frozen(pid);
+            let (ok, errs) = if was {
+                freeze::unfreeze_pids(&[pid])
+            } else {
+                freeze::freeze_pids(&[pid])
+            };
+            let verb = if was { "已解冻" } else { "已冻结" };
+            let suffix = if errs.is_empty() {
+                String::new()
+            } else {
+                format!("；{errs}")
+            };
+            log_line(
+                &mut *app,
+                &format!("{verb} {name}（PID {pid}，{ok} 个{suffix}）"),
+            );
+            (*app).subtitle.redraw();
+            rebuild_lines(&mut *app);
+            render_panel(&mut *app);
+        }
     }
 }
 
@@ -2108,6 +2154,48 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             app.subtitle.tick(0.05);
             if !app.cfg.subtitle {
                 app.subtitle.mute();
+            }
+            // 字幕上的行内按钮：双击"强制关闭 / 打开目录"后在这里执行
+            for action in app.subtitle.take_actions() {
+                match action {
+                    subtitle::SubtitleAction::KillApp { label, pids } => {
+                        let (ok, errs) = power::force_kill_pids(&pids);
+                        if errs.is_empty() {
+                            log_line(app, &format!("字幕：已强制关闭「{label}」（{ok} 个进程）"));
+                        } else {
+                            log_line(
+                                app,
+                                &format!("字幕：强制关闭「{label}」成功 {ok} 个，失败 {errs}"),
+                            );
+                        }
+                    }
+                    subtitle::SubtitleAction::OpenFolder { path } => match power::open_path(&path)
+                    {
+                        Ok(()) => log_line(app, &format!("字幕：已打开目录 {path}")),
+                        Err(e) => log_line(app, &format!("字幕：打开目录失败 {path}：{e}")),
+                    },
+                    subtitle::SubtitleAction::ToggleFreezeApp { label, pids } => {
+                        let was = freeze::all_frozen(&pids);
+                        let (ok, errs) = if was {
+                            freeze::unfreeze_pids(&pids)
+                        } else {
+                            freeze::freeze_pids(&pids)
+                        };
+                        let verb = if was { "已解冻" } else { "已冻结" };
+                        let suffix = if errs.is_empty() {
+                            String::new()
+                        } else {
+                            format!("；{errs}")
+                        };
+                        log_line(
+                            app,
+                            &format!("字幕：{verb}「{label}」（{ok} 个进程{suffix}）"),
+                        );
+                        app.subtitle.redraw();
+                        rebuild_lines(app);
+                        render_panel(app);
+                    }
+                }
             }
             if let Some(glow) = app.glow.as_mut() {
                 if app.cfg.fx_mask & 1 != 0 {

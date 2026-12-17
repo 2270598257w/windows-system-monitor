@@ -713,6 +713,9 @@ impl SysMon {
                 proc_elapsed,
                 self.top_n,
             );
+            // 逐进程显存占用：sysinfo 的 Local Usage 在 WDDM 上取不到，
+            // 用 PDH「GPU Process Memory(*)\Dedicated Usage」补齐。
+            usage::apply_gpu_memory(&mut u.dynamic, &gpu_list, self.top_n);
             self.last_proc_refresh = Instant::now();
             base.usage = u.clone();
             u

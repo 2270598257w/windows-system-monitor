@@ -21,7 +21,8 @@ use windows_sys::Win32::System::Shutdown::{
 };
 use windows_sys::Win32::System::Threading::{
     CreateProcessWithTokenW, GetCurrentProcess, GetCurrentProcessId, OpenProcess,
-    OpenProcessToken, PROCESS_INFORMATION, PROCESS_QUERY_INFORMATION, STARTUPINFOW,
+    OpenProcessToken, PROCESS_INFORMATION, PROCESS_QUERY_INFORMATION, PROCESS_TERMINATE,
+    STARTUPINFOW, TerminateProcess,
 };
 use windows_sys::Win32::UI::Shell::{SHELLEXECUTEINFOW, ShellExecuteExW, ShellExecuteW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -233,8 +234,97 @@ pub fn monitor_off() -> Result<(), String> {
     Ok(())
 }
 
-/// 用资源管理器打开磁盘。
+/// 强制结束一组进程（字幕"强制关闭"按钮用），返回（成功数, 失败明细）。
+pub fn force_kill_pids(pids: &[u32]) -> (usize, String) {
+    let mut ok = 0usize;
+    let mut errs: Vec<String> = Vec::new();
+    for &pid in pids {
+        if pid == 0 || pid == unsafe { GetCurrentProcessId() } {
+            continue;
+        }
+        unsafe {
+            let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
+            if h.is_null() {
+                errs.push(format!("{pid}:{}", GetLastError()));
+                continue;
+            }
+            let r = TerminateProcess(h, 1);
+            let e = GetLastError();
+            CloseHandle(h);
+            if r != 0 {
+                ok += 1;
+            } else {
+                errs.push(format!("{pid}:{e}"));
+            }
+        }
+    }
+    (ok, errs.join(","))
+}
+
+/// 查找本机可用的 Arke 文件管理器可执行文件。
+///
+/// 面板以 SYSTEM 身份运行，`%LOCALAPPDATA%` 指向系统账户，所以要额外枚举
+/// `C:\Users\*\AppData\Local\...` 找到用户安装的 Arke。
+fn find_arke() -> Option<String> {
+    let mut cands: Vec<String> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            cands.push(dir.join("arke.exe").to_string_lossy().to_string());
+        }
+    }
+    if let Ok(pf) = std::env::var("ProgramFiles") {
+        cands.push(format!(r"{pf}\Arke\arke.exe"));
+    }
+    if let Ok(la) = std::env::var("LOCALAPPDATA") {
+        cands.push(format!(r"{la}\Arke\arke.exe"));
+        cands.push(format!(r"{la}\Programs\Arke\arke.exe"));
+    }
+    if let Ok(users) = std::fs::read_dir(r"C:\Users") {
+        let mut dirs: Vec<_> = users.flatten().map(|e| e.path()).collect();
+        dirs.sort();
+        for d in dirs {
+            cands.push(
+                d.join(r"AppData\Local\Arke\arke.exe")
+                    .to_string_lossy()
+                    .to_string(),
+            );
+            cands.push(
+                d.join(r"AppData\Local\Programs\Arke\arke.exe")
+                    .to_string_lossy()
+                    .to_string(),
+            );
+        }
+    }
+    cands
+        .into_iter()
+        .find(|p| std::path::Path::new(p).is_file())
+}
+
+/// 用 Arke 文件管理器打开文件夹或磁盘；找不到 Arke 时退回资源管理器。
 pub fn open_path(path: &str) -> Result<(), String> {
+    if let Some(arke) = find_arke() {
+        let verb = wide_nul("open");
+        let file = wide_nul(&arke);
+        let params = wide_nul(&format!("\"{}\"", path.trim_matches('"')));
+        unsafe {
+            let inst = ShellExecuteW(
+                null_mut(),
+                verb.as_ptr(),
+                file.as_ptr(),
+                params.as_ptr(),
+                null(),
+                SW_SHOWNORMAL,
+            );
+            if inst as isize > 32 {
+                return Ok(());
+            }
+        }
+    }
+    open_path_explorer(path)
+}
+
+/// 回退方案：用资源管理器打开。
+fn open_path_explorer(path: &str) -> Result<(), String> {
     let verb = wide_nul("open");
     let file = wide_nul("explorer.exe");
     let params = wide_nul(path);

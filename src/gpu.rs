@@ -140,6 +140,8 @@ pub struct GpuPerf {
     dedicated: *mut c_void,
     shared: *mut c_void,
     committed: *mut c_void,
+    /// 逐进程专用显存（`\GPU Process Memory(*)\Dedicated Usage`）。
+    proc_mem: *mut c_void,
     /// 初始化失败后的下次重试时间（计数器可能尚未注册）。
     retry_at: Option<Instant>,
 }
@@ -152,6 +154,7 @@ impl Default for GpuPerf {
             dedicated: std::ptr::null_mut(),
             shared: std::ptr::null_mut(),
             committed: std::ptr::null_mut(),
+            proc_mem: std::ptr::null_mut(),
             retry_at: None,
         }
     }
@@ -201,6 +204,7 @@ impl GpuPerf {
             let dedicated = add(r"\GPU Adapter Memory(*)\Dedicated Usage");
             let shared = add(r"\GPU Adapter Memory(*)\Shared Usage");
             let committed = add(r"\GPU Adapter Memory(*)\Total Committed");
+            let proc_mem = add(r"\GPU Process Memory(*)\Dedicated Usage");
             if !ok {
                 PdhCloseQuery(query);
                 self.retry_at = Some(Instant::now() + Duration::from_secs(60));
@@ -211,28 +215,32 @@ impl GpuPerf {
             self.dedicated = dedicated;
             self.shared = shared;
             self.committed = committed;
+            self.proc_mem = proc_mem;
             true
         }
     }
 
-    /// 返回 (每个 LUID 的最大引擎占用, 每个 LUID 的显存字节, 每个 (LUID, PID) 的最大占用)。
+    /// 返回 (每个 LUID 的最大引擎占用, 每个 LUID 的显存字节,
+    ///       每个 (LUID, PID) 的最大占用, 每个 (LUID, PID) 的专用显存字节)。
     fn sample(
         &mut self,
     ) -> (
         HashMap<String, u32>,
         HashMap<String, (u64, u64, u64)>,
         HashMap<(String, u32), u32>,
+        HashMap<(String, u32), u64>,
     ) {
         let mut usage = HashMap::new();
         let mut memory = HashMap::new();
         let mut processes = HashMap::new();
+        let mut proc_memory = HashMap::new();
         if !self.open() {
-            return (usage, memory, processes);
+            return (usage, memory, processes, proc_memory);
         }
         unsafe {
             let st = PdhCollectQueryData(self.query);
             if st != 0 {
-                return (usage, memory, processes);
+                return (usage, memory, processes, proc_memory);
             }
         }
 
@@ -241,6 +249,7 @@ impl GpuPerf {
             (self.dedicated, CounterKind::Dedicated),
             (self.shared, CounterKind::Shared),
             (self.committed, CounterKind::Committed),
+            (self.proc_mem, CounterKind::ProcMem),
         ] {
             let rows = unsafe { formatted_rows(counter, matches!(kind, CounterKind::Engine)) };
             for (name, value) in rows {
@@ -266,10 +275,21 @@ impl GpuPerf {
                     CounterKind::Committed => {
                         memory.entry(luid).or_insert((0, 0, 0)).2 = value.max(0.0) as u64;
                     }
+                    CounterKind::ProcMem => {
+                        if let Some(pid) = pid_from_instance(&name) {
+                            let bytes = value.max(0.0) as u64;
+                            if bytes > 0 {
+                                let e = proc_memory.entry((luid, pid)).or_insert(0);
+                                if bytes > *e {
+                                    *e = bytes;
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
-        (usage, memory, processes)
+        (usage, memory, processes, proc_memory)
     }
 }
 
@@ -279,6 +299,7 @@ enum CounterKind {
     Dedicated,
     Shared,
     Committed,
+    ProcMem,
 }
 
 /// 读取一个通配符计数器的全部实例值（百分比用 double，字节数用 large）。
@@ -583,7 +604,7 @@ pub fn collect(
     // ---- Windows GPU 性能计数器：补 DXGI / NVML 拿不到的 AMD / Intel 核显 ----
     // GPUEngine / GPUAdapterMemory 的实例名都带 LUID，与 DXGI GetDesc1 的 LUID 对应。
     // PDH 常驻查询每秒采集一次（几毫秒），不再走每次约 0.5 秒的 WMI 大查询。
-    let (luid_usage, luid_mem, luid_procs) = perf.sample();
+    let (luid_usage, luid_mem, luid_procs, luid_proc_mem) = perf.sample();
     // `fast` / `base` 仍用于 WMI 视频控制器的 60 秒缓存。
     let _ = (fast, base);
 
@@ -694,6 +715,24 @@ pub fn collect(
                         utilization_percent: Some(*usage),
                     });
                 }
+            }
+        }
+        // 逐进程专用显存：PDH「GPU Process Memory」在 WDDM 上可用（NVML 的
+        // 显存字段在消费级显卡上常是 N/A，所以所有显卡都用它补）。
+        for ((luid, pid), bytes) in &luid_proc_mem {
+            if luid != &key {
+                continue;
+            }
+            if let Some(p) = dev.processes.iter_mut().find(|p| p.pid == *pid) {
+                p.used_memory_bytes = Some(p.used_memory_bytes.unwrap_or(0).max(*bytes));
+            } else {
+                dev.processes.push(GpuProcess {
+                    pid: *pid,
+                    name: process_names.get(pid).cloned(),
+                    kind: "wddm".to_string(),
+                    used_memory_bytes: Some(*bytes),
+                    utilization_percent: None,
+                });
             }
         }
     }

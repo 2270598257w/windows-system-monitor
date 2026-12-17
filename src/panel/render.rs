@@ -1365,6 +1365,36 @@ pub fn draw_panel(
                 }
                 y += bh + 7;
             }
+            LineKind::Buttons2 => {
+                layer.select_font(fonts.normal);
+                let bh = fonts.line_height + 8;
+                let gap = 6;
+                let bw = (avail_w - gap * 3) / 4;
+                // 第一列（"关机"正下方）是整机冻结 / 解冻按钮
+                let bx = margin;
+                let label = if line.label.is_empty() {
+                    "冻结"
+                } else {
+                    line.label.as_str()
+                };
+                layer.rect(bx, y, bw, bh, 26);
+                layer.rect(bx, y, bw, 1, 96);
+                layer.rect(bx, y + bh - 1, bw, 1, 42);
+                layer.rect(bx, y, 1, bh, 52);
+                layer.rect(bx + bw - 1, y, 1, bh, 52);
+                layer.rect_bar(bx + 8, y + 1, bw - 16, 1, 120);
+                layer.text(label, bx, y + 1, bw, bh, 235, Align::Center);
+                if let Some(action) = &line.action {
+                    hits.push(Hit {
+                        x: bx,
+                        y,
+                        w: bw,
+                        h: bh,
+                        action: action.clone(),
+                    });
+                }
+                y += bh + 7;
+            }
             LineKind::Clock => {
                 let date_h = fonts.small_height;
                 layer.select_font(fonts.small);
@@ -1651,15 +1681,28 @@ pub fn draw_panel(
             LineKind::Proc => {
                 layer.select_font(fonts.small);
                 let kill_label = "强制关闭";
-                // 右侧强制关闭按钮：宽度按文字实测，保证窄面板下也不会把文字挤掉。
+                let frozen = matches!(
+                    &line.freeze,
+                    Some(Action::ToggleFreezeProc { pid, .. }) if crate::panel::freeze::is_frozen(*pid)
+                );
+                let freeze_label = if frozen { "解冻" } else { "冻结" };
+                // 右侧两个按钮：冻结/解冻 + 强制关闭（宽度按文字实测，窄面板也不挤字）
                 let btn_w = (layer.text_width(kill_label) + 12)
-                    .min((avail_w as f32 * 0.34) as i32)
+                    .min((avail_w as f32 * 0.30) as i32)
                     .max(36);
                 let btn_x = margin + avail_w - btn_w;
-                let value_right = btn_x - 6;
+                let freeze_w = (layer
+                    .text_width("解冻")
+                    .max(layer.text_width("冻结"))
+                    + 12)
+                    .min((avail_w as f32 * 0.20) as i32)
+                    .max(32);
+                let freeze_x = (btn_x - freeze_w - 4).max(margin);
                 layer.select_font(fonts.normal);
                 let lh = fonts.line_height;
-                let value_w = ((avail_w as f32) * 0.42).round().max(70.0) as i32;
+                let value_right = (freeze_x - 6).max(margin);
+                let value_span = (value_right - margin).max(40);
+                let value_w = ((value_span as f32) * 0.42).round().max(48.0) as i32;
                 let value_x = value_right - value_w;
                 let name_w = (value_x - margin - 4).max(20);
                 // 极淡的隔行底纹：必须先画，否则会盖住下面的文字。
@@ -1686,6 +1729,38 @@ pub fn draw_panel(
                     layer.text(&line.label, margin, y, name_w, lh, 215, Align::Left);
                 }
                 layer.text(&line.value, value_x, y, value_w, lh, 255, Align::Right);
+                if let Some(freeze) = &line.freeze {
+                    // 冻结按钮：蓝/绿色系，与红色强制关闭区分
+                    let by = y + 1;
+                    let bh = lh - 2;
+                    layer.rect(freeze_x, by, freeze_w, bh, 26);
+                    layer.rect(freeze_x, by, freeze_w, 1, 96);
+                    layer.rect(freeze_x, by + bh - 1, freeze_w, 1, 42);
+                    layer.rect(freeze_x + freeze_w - 1, by, 1, bh, 52);
+                    if frozen {
+                        layer.rect_bar(freeze_x, by, 2, bh, 230);
+                        layer.zone_bar(freeze_x, by, 2, bh, 1.0, 1);
+                    } else {
+                        layer.rect_bar(freeze_x, by, 2, bh, 180);
+                    }
+                    layer.select_font(fonts.small);
+                    layer.text(
+                        freeze_label,
+                        freeze_x + 3,
+                        y,
+                        freeze_w - 6,
+                        lh,
+                        225,
+                        Align::Center,
+                    );
+                    hits.push(Hit {
+                        x: freeze_x,
+                        y: start_y,
+                        w: freeze_w,
+                        h: lh,
+                        action: freeze.clone(),
+                    });
+                }
                 if let Some(kill) = &line.kill {
                     // 扁平卡片 + 左侧红色危险条：一眼能看出这个按钮会结束进程。
                     let by = y + 1;
@@ -1947,7 +2022,7 @@ fn measure_height(fonts: &Fonts, lines: &[Line]) -> i32 {
     for line in lines {
         y += match line.kind {
             LineKind::Title => fonts.title_height + 6,
-            LineKind::Buttons => fonts.line_height + 8 + 7,
+            LineKind::Buttons | LineKind::Buttons2 => fonts.line_height + 8 + 7,
             LineKind::Clock => fonts.clock_height + fonts.small_height + 2,
             LineKind::Section => fonts.small_height + 4,
             LineKind::Note => fonts.small_height,

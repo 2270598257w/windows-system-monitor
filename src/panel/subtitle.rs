@@ -16,22 +16,25 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr::{null, null_mut};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{RECT, SIZE};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC,
     CreateDIBSection, CreateFontIndirectW, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC,
-    GetTextExtentPoint32W, HBITMAP, HDC, HFONT, HGDIOBJ, LOGFONTW, ReleaseDC, SelectObject,
-    SetBkMode, SetTextColor, TextOutW,
+    GetTextExtentPoint32W, HBITMAP, HDC, HFONT, HGDIOBJ, LOGFONTW, ReleaseDC, ScreenToClient,
+    SelectObject, SetBkMode, SetTextColor, TextOutW,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, GetForegroundWindow, GetWindowThreadProcessId, HWND_TOPMOST,
-    RegisterClassExW, SWP_NOACTIVATE, SetWindowPos, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, GetForegroundWindow, GetWindowThreadProcessId, HTCLIENT,
+    HTTRANSPARENT, HWND_TOPMOST, MA_NOACTIVATE, RegisterClassExW, SWP_NOACTIVATE, SetWindowPos,
+    WNDCLASSEXW, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_NCHITTEST, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
+use super::freeze;
 use super::fx::Surface;
 use super::power::wide_nul;
 use super::render::screen_dpi;
@@ -66,10 +69,16 @@ const NET_RETRANS_MIN_TRAFFIC: f64 = 512.0 * 1024.0;
 const NET_RETRANS_MIN_PPS: f64 = 10.0;
 const GPU_WARN: f32 = 90.0;
 const GPU_CRIT: f32 = 97.0;
-/// 显存阈值定得很高：本地模型/游戏会长期把显存占到 90% 以上，那是正常状态；
-/// 只有真的快不够用（97% / 99%）并且 GPU 同时在忙时才搭着说一句。
 const VRAM_WARN: f32 = 0.97;
 const VRAM_CRIT: f32 = 0.99;
+/// 存量提醒：显存用到 90% 就提醒（本地模型/游戏常驻很常见），97% 升级为告警；
+/// 即使不影响性能也要说出来，别让字幕一直只说"一切正常"。
+const VRAM_FULL_WARN: f32 = 0.90;
+const VRAM_FULL_CRIT: f32 = 0.97;
+/// 磁盘分区用到 90% 才提醒空间偏紧，95% 升级为告警；
+/// 硬盘很大时 80% 仍有上百 GB 余量，不算问题，只在细节行里显示占用率。
+const VOLUME_USAGE_WARN: f64 = 90.0;
+const VOLUME_USAGE_CRIT: f64 = 95.0;
 const NET_RETRANS_WARN: f64 = 0.02;
 const NET_RETRANS_CRIT: f64 = 0.05;
 const NET_LAT_WARN: f64 = 150.0;
@@ -96,6 +105,87 @@ pub enum Style {
     Metric,
     /// 第二行细节（浅灰）
     Detail,
+    /// 行内按钮：强制关闭
+    ButtonKill,
+    /// 行内按钮：打开目录
+    ButtonOpen,
+    /// 行内按钮：冻结 / 解冻
+    ButtonFreeze,
+}
+
+/// 行内按钮占位符：渲染时替换成真正的按钮，不会出现在日志/文本里。
+const MARK_KILL: char = '\u{1}';
+const MARK_OPEN: char = '\u{2}';
+const MARK_FREEZE: char = '\u{3}';
+const BTN_KILL_TEXT: &str = "强制关闭";
+const BTN_OPEN_TEXT: &str = "打开目录";
+const BTN_FREEZE_TEXT: &str = "冻结";
+const BTN_UNFREEZE_TEXT: &str = "解冻";
+
+/// 字幕句子里"主角"程序：用来在字幕上挂"冻结 / 强制关闭 / 打开目录"按钮。
+#[derive(Debug, Clone)]
+pub struct Target {
+    pub label: String,
+    pub exe: Option<String>,
+    pub pids: Vec<u32>,
+    pub killable: bool,
+    pub freezable: bool,
+}
+
+/// 字幕上双击按钮后要执行的动作（由面板主线程取走并执行）。
+#[derive(Debug, Clone)]
+pub enum SubtitleAction {
+    KillApp { label: String, pids: Vec<u32> },
+    OpenFolder { path: String },
+    ToggleFreezeApp { label: String, pids: Vec<u32> },
+}
+
+#[derive(Clone)]
+struct HitButton {
+    rect: RECT,
+    action: SubtitleAction,
+}
+
+struct HitState {
+    buttons: Vec<HitButton>,
+    pending: Vec<SubtitleAction>,
+    /// 上一次左键按下的时间与客户区坐标（分层 + NOACTIVATE 窗口下系统双击消息
+    /// 不一定送达，和面板一样自己按"时间 + 位置"判双击）。
+    last_down: Option<(Instant, i32, i32)>,
+}
+
+/// 字幕窗口收到鼠标事件时查按钮位置、把双击动作排进队列。
+static HIT: Mutex<HitState> = Mutex::new(HitState {
+    buttons: Vec::new(),
+    pending: Vec::new(),
+    last_down: None,
+});
+
+/// 系统关键进程不允许从字幕强行关闭，避免误点把系统弄崩。
+fn kill_protected(key: &str) -> bool {
+    matches!(
+        key,
+        "system"
+            | "registry"
+            | "memory compression"
+            | "secure system"
+            | "system idle process"
+            | "smss.exe"
+            | "csrss.exe"
+            | "wininit.exe"
+            | "services.exe"
+            | "lsass.exe"
+            | "winlogon.exe"
+            | "dwm.exe"
+            | "fontdrvhost.exe"
+            | "audiodg.exe"
+            | "explorer.exe"
+    )
+}
+
+/// 单程序冻结的保护范围：比"强制关闭"更宽（允许冻结安全软件），只挡系统关键进程。
+fn freeze_protected(key: &str) -> bool {
+    freeze::protected_name(key)
 }
 
 #[derive(Debug, Clone)]
@@ -131,10 +221,15 @@ pub struct Caption {
     pub detail: Vec<Run>,
     /// 纯文本版本（日志用）
     pub plain: String,
+    /// 这句话的主角程序（可挂"强制关闭 / 打开目录"按钮）
+    pub target: Option<Target>,
 }
 
 fn plain_of(runs: &[Run]) -> String {
-    runs.iter().map(|r| r.text.as_str()).collect()
+    runs.iter()
+        .flat_map(|r| r.text.chars())
+        .filter(|c| *c != MARK_KILL && *c != MARK_OPEN && *c != MARK_FREEZE)
+        .collect()
 }
 
 fn build_caption(
@@ -163,7 +258,24 @@ fn build_caption(
         main,
         detail,
         plain,
+        target: None,
     }
+}
+
+fn mk_target(a: &AppAgg) -> Target {
+    Target {
+        label: prog_label(a),
+        exe: a.exe.clone(),
+        pids: a.pids.clone(),
+        killable: !a.system && !kill_protected(&a.key),
+        freezable: !a.pids.is_empty() && !freeze_protected(&a.key),
+    }
+}
+
+/// 给一句话挂上主角程序（链式调用，放在 build_caption 后面）。
+fn with_target(mut cap: Caption, t: Option<Target>) -> Caption {
+    cap.target = t;
+    cap
 }
 
 fn join_runs(parts: Vec<Vec<Run>>, sep: &str) -> Vec<Run> {
@@ -440,11 +552,14 @@ struct AppAgg {
     cpu: f32,
     mem: u64,
     gpu: f32,
+    gpu_mem: u64,
     disk: f64,
     net: f64,
     handles: u32,
     system: bool,
     top_cpu: f32,
+    /// 这个聚合项包含的所有进程 PID（强制关闭时全关掉）
+    pids: Vec<u32>,
 }
 
 fn is_system_proc(key: &str, exe: Option<&str>, session_id: Option<u32>) -> bool {
@@ -489,6 +604,10 @@ fn aggregate(snap: &Snapshot) -> Vec<AppAgg> {
             }
         });
         e.count += 1;
+        e.pids.push(p.pid);
+        if e.pid == 0 {
+            e.pid = p.pid;
+        }
         let cpu = p.cpu_percent_total.max(0.0);
         e.cpu += cpu;
         if cpu > e.top_cpu {
@@ -497,6 +616,7 @@ fn aggregate(snap: &Snapshot) -> Vec<AppAgg> {
         }
         e.mem += p.memory_bytes;
         e.gpu = e.gpu.max(p.gpu_usage_percent.unwrap_or(0.0));
+        e.gpu_mem += p.gpu_memory_bytes.unwrap_or(0);
         e.disk += p.disk_read_bytes_per_sec.max(0.0) + p.disk_write_bytes_per_sec.max(0.0);
         e.net += p.net_rx_bytes_per_sec.max(0.0) + p.net_tx_bytes_per_sec.max(0.0);
         let h = p.handle_count.unwrap_or(0);
@@ -598,6 +718,7 @@ fn culprit_detail(apps: &[AppAgg], culprits: &[usize], fg_idx: Option<usize>) ->
         if let Some(exe) = a.exe.as_deref() {
             s.push_str(" · ");
             s.push_str(&ellipsis_mid(exe, 76));
+            s.push('\u{2}');
         }
     } else if !culprits.is_empty() {
         let parts: Vec<String> = culprits
@@ -608,11 +729,15 @@ fn culprit_detail(apps: &[AppAgg], culprits: &[usize], fg_idx: Option<usize>) ->
             })
             .collect();
         s.push_str(&parts.join(" + "));
-        // 两个程序时把各自的路径都带上（各自缩短一些），方便定位到底是哪两个。
-        for &i in culprits {
+        // 两个程序时把各自的路径都带上（各自缩短一些），方便定位到底是哪两个；
+        // 目录按钮只挂在第一（最主要）个程序的路径后面。
+        for (k, &i) in culprits.iter().enumerate() {
             if let Some(exe) = apps[i].exe.as_deref() {
                 s.push_str(" · ");
                 s.push_str(&ellipsis_mid(exe, 44));
+                if k == 0 {
+                    s.push('\u{2}');
+                }
             }
         }
     }
@@ -642,6 +767,23 @@ fn detail_text(text: String) -> Vec<Run> {
 
 // ======================= 自动拼接句子 =======================
 
+/// 占用率最高的固定磁盘分区。
+#[derive(Debug, Clone)]
+struct VolumeStock {
+    mount: String,
+    pct: f64,
+    avail: u64,
+}
+
+/// "C:\\" → "C 盘"；其它挂载点原样返回。
+fn drive_label(mount: &str) -> String {
+    let mut chars = mount.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() => format!("{} 盘", c.to_ascii_uppercase()),
+        _ => mount.trim_end_matches(['\\', '/']).to_string(),
+    }
+}
+
 struct Ctx<'a> {
     snap: &'a Snapshot,
     apps: Vec<AppAgg>,
@@ -654,6 +796,9 @@ struct Ctx<'a> {
     disk_busy: f64,
     gpu: f32,
     vram: f32,
+    vram_total: u64,
+    /// 占用最多空间的固定磁盘分区（用于存量提醒与正常态展示）
+    vol: Option<VolumeStock>,
     retrans: f64,
     /// 流量够大且重传率达到阈值才算数（几乎没流量时重传率没有意义，容易误报）
     retrans_active: bool,
@@ -711,12 +856,32 @@ pub fn compose(snap: &Snapshot, frame_interval_ms: f64) -> Caption {
     }
     let mut gpu = 0.0f32;
     let mut vram = 0.0f32;
+    let mut vram_total = 0u64;
     for g in &snap.gpus.devices {
         gpu = gpu.max(g.gpu_usage_percent.unwrap_or(0) as f32);
         if let (Some(used), Some(total)) = (g.vram_used_bytes, g.vram_total_bytes) {
             if total > 0 {
-                vram = vram.max((used as f64 / total as f64) as f32);
+                let ratio = (used as f64 / total as f64) as f32;
+                if ratio > vram {
+                    vram = ratio;
+                    vram_total = total;
+                }
             }
+        }
+    }
+    // 占用率最高的固定分区（至少 1 GB，排除可移动盘）
+    let mut vol: Option<VolumeStock> = None;
+    for v in &snap.disks.volumes {
+        if v.is_removable || v.total_bytes < 1024 * 1024 * 1024 {
+            continue;
+        }
+        let better = vol.as_ref().is_none_or(|cur| v.usage_percent > cur.pct);
+        if better {
+            vol = Some(VolumeStock {
+                mount: v.mount_point.clone(),
+                pct: v.usage_percent,
+                avail: v.available_bytes,
+            });
         }
     }
     let retrans = snap.perf.tcp_retransmit_ratio.unwrap_or(0.0);
@@ -743,6 +908,8 @@ pub fn compose(snap: &Snapshot, frame_interval_ms: f64) -> Caption {
         disk_busy,
         gpu,
         vram,
+        vram_total,
+        vol,
         retrans,
         retrans_active,
         net_lat,
@@ -944,7 +1111,10 @@ fn cpu_caption(ctx: &Ctx, culprits: &[usize], crit: bool, prio: u32) -> Caption 
         &culprit_detail(&ctx.apps, culprits, ctx.fg_idx),
         &format!("总占用 {}", pct(ctx.cpu)),
     );
-    build_caption(tag, sev, prio, key, body, detail)
+    with_target(
+        build_caption(tag, sev, prio, key, body, detail),
+        culprits.first().map(|&i| mk_target(&ctx.apps[i])),
+    )
 }
 
 fn mem_caption(ctx: &Ctx, culprits: &[usize], crit: bool, prio: u32) -> Caption {
@@ -1013,7 +1183,10 @@ fn mem_caption(ctx: &Ctx, culprits: &[usize], crit: bool, prio: u32) -> Caption 
         &culprit_detail(&ctx.apps, culprits, ctx.fg_idx),
         &format!("内存 {}", pct(ctx.mem)),
     );
-    build_caption(tag, sev, prio, key, body, detail)
+    with_target(
+        build_caption(tag, sev, prio, key, body, detail),
+        culprits.first().map(|&i| mk_target(&ctx.apps[i])),
+    )
 }
 
 fn cpu_mem_caption(
@@ -1061,7 +1234,10 @@ fn cpu_mem_caption(
     }
     let key = format!("cpumem::{}", names.join("+"));
     let detail = culprit_detail(&ctx.apps, &merged, ctx.fg_idx);
-    build_caption("CPU + 内存", sev, prio, key, body, detail)
+    with_target(
+        build_caption("CPU + 内存", sev, prio, key, body, detail),
+        merged.first().map(|&i| mk_target(&ctx.apps[i])),
+    )
 }
 
 fn disk_caption(ctx: &Ctx, culprits: &[usize], crit: bool, prio: u32) -> Caption {
@@ -1108,7 +1284,10 @@ fn disk_caption(ctx: &Ctx, culprits: &[usize], crit: bool, prio: u32) -> Caption
     }
     let key = format!("disk::{}", key_names.join("+"));
     let detail = append_detail(&culprit_detail(&ctx.apps, culprits, ctx.fg_idx), &cond);
-    build_caption("磁盘", sev, prio, key, body, detail)
+    with_target(
+        build_caption("磁盘", sev, prio, key, body, detail),
+        culprits.first().map(|&i| mk_target(&ctx.apps[i])),
+    )
 }
 
 fn gpu_caption(ctx: &Ctx, culprits: &[usize], crit: bool, prio: u32) -> Caption {
@@ -1153,7 +1332,10 @@ fn gpu_caption(ctx: &Ctx, culprits: &[usize], crit: bool, prio: u32) -> Caption 
         &culprit_detail(&ctx.apps, culprits, ctx.fg_idx),
         &format!("GPU {} · 显存 {}", pct(ctx.gpu), pct(ctx.vram * 100.0)),
     );
-    build_caption("显卡", sev, prio, key, body, detail)
+    with_target(
+        build_caption("显卡", sev, prio, key, body, detail),
+        culprits.first().map(|&i| mk_target(&ctx.apps[i])),
+    )
 }
 
 fn net_caption(ctx: &Ctx, culprits: &[usize], crit: bool, prio: u32) -> Caption {
@@ -1211,7 +1393,10 @@ fn net_caption(ctx: &Ctx, culprits: &[usize], crit: bool, prio: u32) -> Caption 
             pct((ctx.retrans * 100.0) as f32)
         ),
     );
-    build_caption("网络", sev, prio, key, body, detail)
+    with_target(
+        build_caption("网络", sev, prio, key, body, detail),
+        culprits.first().map(|&i| mk_target(&ctx.apps[i])),
+    )
 }
 
 fn dpc_caption(ctx: &Ctx, crit: bool, prio: u32) -> Caption {
@@ -1241,7 +1426,10 @@ fn handle_caption(ctx: &Ctx, idx: usize, crit: bool) -> Caption {
     ];
     let key = format!("handles::{}", prog_label(a));
     let detail = culprit_detail(&ctx.apps, &[idx], ctx.fg_idx);
-    build_caption("句柄", sev, prio, key, body, detail)
+    with_target(
+        build_caption("句柄", sev, prio, key, body, detail),
+        Some(mk_target(a)),
+    )
 }
 
 fn jitter_caption(
@@ -1320,14 +1508,61 @@ fn jitter_caption(
             pct((ctx.retrans * 100.0) as f32)
         ));
     }
-    build_caption("卡顿", sev, prio, format!("jitter::{key_part}"), body, detail)
+    with_target(
+        build_caption("卡顿", sev, prio, format!("jitter::{key_part}"), body, detail),
+        cause
+            .as_ref()
+            .and_then(|(_, _, cs)| cs.first())
+            .map(|&i| mk_target(&ctx.apps[i])),
+    )
 }
 
 fn normal_caption(ctx: &Ctx, cpu_sorted: &[usize]) -> Caption {
     let mut body: Vec<Run> = Vec::new();
     let mut key_name = String::new();
     let detail;
-    body.push(r_main("系统流畅 · "));
+    // 存量提醒：显存/磁盘空间快满了，虽然不影响性能，也要在句子里点出来，
+    // 不能让字幕一直只报"一切正常"。
+    let vram_trouble = ctx.vram >= VRAM_FULL_WARN;
+    // 硬盘很大时 80% 仍有上百 GB 余量，不算问题；只有 >=90% 或剩余很少才提醒。
+    let vol_trouble = ctx.vol.as_ref().is_some_and(|v| {
+        v.pct >= VOLUME_USAGE_WARN || (v.pct >= 85.0 && v.avail < 20 * 1024 * 1024 * 1024)
+    });
+    let stock_crit = (vram_trouble && ctx.vram >= VRAM_FULL_CRIT)
+        || (vol_trouble && ctx.vol.as_ref().is_some_and(|v| v.pct >= VOLUME_USAGE_CRIT));
+    // 显存是被谁占去的：列出来，不能只报"显存快满"。
+    let vram_culprit = if vram_trouble {
+        let sorted = sorted_idx(&ctx.apps, |a| a.gpu_mem as f64);
+        sorted
+            .first()
+            .copied()
+            .filter(|&i| ctx.apps[i].gpu_mem >= 200 * 1024 * 1024)
+    } else {
+        None
+    };
+    // 细节里始终带上显存与磁盘空间占用，紧张时补上容量/剩余空间。
+    let mut stock_tail = String::new();
+    if ctx.vram_total > 0 {
+        stock_tail.push_str(&format!(" · 显存 {:.0}%", ctx.vram * 100.0));
+    }
+    if let Some(v) = ctx.vol.as_ref() {
+        if vol_trouble {
+            stock_tail.push_str(&format!(
+                " · {} {:.0}%（剩 {}）",
+                drive_label(&v.mount),
+                v.pct,
+                fmt_ram(v.avail)
+            ));
+        } else {
+            stock_tail.push_str(&format!(" · {} {:.0}%", drive_label(&v.mount), v.pct));
+        }
+    }
+    body.push(r_main(match (vram_trouble, vol_trouble) {
+        (false, false) => "系统流畅 · ",
+        (true, false) => "性能流畅，但显存偏高 · ",
+        (false, true) => "性能流畅，但磁盘空间偏紧 · ",
+        (true, true) => "性能流畅，但显存偏高、磁盘空间偏紧 · ",
+    }));
     if let Some(fg) = ctx.fg_idx {
         let a = &ctx.apps[fg];
         key_name = prog_label(a);
@@ -1345,6 +1580,7 @@ fn normal_caption(ctx: &Ctx, cpu_sorted: &[usize]) -> Caption {
         if let Some(exe) = a.exe.as_deref() {
             d.push_str(" · ");
             d.push_str(&ellipsis_mid(exe, 76));
+            d.push('\u{2}');
         }
         if ctx.disk_lat > 0.0 {
             d.push_str(&format!(" · 磁盘 {:.1} ms", ctx.disk_lat));
@@ -1352,10 +1588,11 @@ fn normal_caption(ctx: &Ctx, cpu_sorted: &[usize]) -> Caption {
         if ctx.net_lat > 0.0 {
             d.push_str(&format!(" · 外网 {:.0} ms", ctx.net_lat));
         }
+        d.push_str(&stock_tail);
         detail = detail_text(d);
     } else {
         detail = detail_text(format!(
-            "磁盘 {:.1} ms · 外网 {:.0} ms · 重传 {}",
+            "磁盘 {:.1} ms · 外网 {:.0} ms · 重传 {}{stock_tail}",
             ctx.disk_lat,
             ctx.net_lat,
             pct((ctx.retrans * 100.0) as f32)
@@ -1374,8 +1611,40 @@ fn normal_caption(ctx: &Ctx, cpu_sorted: &[usize]) -> Caption {
             body.push(r_metric(format!(" {}", pct(a.cpu))));
         }
     }
+    if vram_trouble {
+        body.push(r_main(" · 显存 "));
+        body.push(r_metric(pct(ctx.vram * 100.0)));
+        if let Some(i) = vram_culprit {
+            let a = &ctx.apps[i];
+            body.push(r_main("（快满，主要是"));
+            body.push(r_prog(format!("「{}」", prog_label(a))));
+            body.push(r_main("占用）"));
+        } else {
+            body.push(r_main("（快满）"));
+        }
+    }
+    if vol_trouble {
+        if let Some(v) = ctx.vol.as_ref() {
+            body.push(r_main(format!(" · {}", drive_label(&v.mount))));
+            body.push(r_main("已用 "));
+            body.push(r_metric(pct(v.pct as f32)));
+            body.push(r_main("（剩 "));
+            body.push(r_metric(fmt_ram(v.avail)));
+            body.push(r_main("）"));
+        }
+    }
     let key = format!("normal::{key_name}");
-    build_caption("正常", 0, 10, key, body, detail)
+    let (tag, sev) = if stock_crit {
+        ("告警", 2)
+    } else if vram_trouble || vol_trouble {
+        ("提醒", 1)
+    } else {
+        ("正常", 0)
+    };
+    with_target(
+        build_caption(tag, sev, 10, key, body, detail),
+        ctx.fg_idx.map(|i| mk_target(&ctx.apps[i])),
+    )
 }
 
 // ======================= 渲染 =======================
@@ -1470,10 +1739,6 @@ fn text_width(dc: HDC, s: &str) -> i32 {
     sz.cx
 }
 
-fn runs_width(dc: HDC, runs: &[Run]) -> i32 {
-    runs.iter().map(|r| text_width(dc, &r.text)).sum()
-}
-
 /// 每种样式写到哪个颜色通道：红=正文，绿=程序名，蓝=指标数值。
 /// 第二行细节也写红通道，但亮度降到约 69%，自然变成浅灰。
 fn channel_color(style: Style) -> u32 {
@@ -1482,6 +1747,8 @@ fn channel_color(style: Style) -> u32 {
         Style::Program => 0x0000_FF00,
         Style::Metric => 0x00FF_0000,
         Style::Detail => 0x0000_00AF,
+        // 按钮上的文字统一用白色（主通道），背景色单独画在表面缓冲上。
+        Style::ButtonKill | Style::ButtonOpen | Style::ButtonFreeze => 0x0000_00FF,
     }
 }
 
@@ -1496,43 +1763,6 @@ fn severity_color(sev: u8) -> (u8, u8, u8) {
         0 => COLOR_OK,
         1 => COLOR_WARN,
         _ => COLOR_CRIT,
-    }
-}
-
-unsafe fn draw_runs(m: &MaskDib, font: HFONT, runs: &[Run], x0: i32, y0: i32, max_x: i32) {
-    SelectObject(m.dc, font);
-    SetBkMode(m.dc, TRANSPARENT);
-    let mut x = x0;
-    for run in runs {
-        let wide: Vec<u16> = run.text.encode_utf16().collect();
-        if wide.is_empty() {
-            continue;
-        }
-        if x >= max_x {
-            break;
-        }
-        let mut sz = SIZE { cx: 0, cy: 0 };
-        GetTextExtentPoint32W(m.dc, wide.as_ptr(), wide.len() as i32, &mut sz);
-        SetTextColor(m.dc, channel_color(run.style));
-        if x + sz.cx <= max_x {
-            TextOutW(m.dc, x, y0, wide.as_ptr(), wide.len() as i32);
-            x += sz.cx;
-        } else {
-            // 放不下就逐字截断，绝不让文字溢出卡片
-            let avail = max_x - x;
-            let mut n = wide.len();
-            while n > 1 {
-                GetTextExtentPoint32W(m.dc, wide.as_ptr(), n as i32, &mut sz);
-                if sz.cx <= avail {
-                    break;
-                }
-                n -= 1;
-            }
-            if n > 0 && sz.cx <= avail {
-                TextOutW(m.dc, x, y0, wide.as_ptr(), n as i32);
-            }
-            break;
-        }
     }
 }
 
@@ -1566,12 +1796,268 @@ fn draw_round_rect(
     }
 }
 
+struct BtnMetrics {
+    kill_w: i32,
+    open_w: i32,
+    freeze_w: i32,
+    h: i32,
+    gap: i32,
+}
+
+/// 把文本里的占位符拆成独立的按钮 Run。
+fn split_markers(runs: &[Run]) -> Vec<Run> {
+    let mut out = Vec::new();
+    for r in runs {
+        let mut cur = String::new();
+        for ch in r.text.chars() {
+            if ch == MARK_KILL || ch == MARK_OPEN || ch == MARK_FREEZE {
+                if !cur.is_empty() {
+                    out.push(Run {
+                        text: std::mem::take(&mut cur),
+                        style: r.style,
+                    });
+                }
+                out.push(Run {
+                    text: ch.to_string(),
+                    style: if ch == MARK_KILL {
+                        Style::ButtonKill
+                    } else if ch == MARK_OPEN {
+                        Style::ButtonOpen
+                    } else {
+                        Style::ButtonFreeze
+                    },
+                });
+            } else {
+                cur.push(ch);
+            }
+        }
+        if !cur.is_empty() {
+            out.push(Run { text: cur, style: r.style });
+        }
+    }
+    out
+}
+
+/// 主行：在第一个程序名（青色）后面依次插入"冻结"与"强制关闭"按钮占位符。
+fn inject_proc_markers(main: &[Run], freezable: bool, killable: bool) -> Vec<Run> {
+    let mut out: Vec<Run> = Vec::new();
+    let mut done = !(freezable || killable);
+    for r in main {
+        out.push(r.clone());
+        if !done && r.style == Style::Program {
+            if freezable {
+                out.push(r_main(MARK_FREEZE.to_string()));
+            }
+            if killable {
+                out.push(r_main(MARK_KILL.to_string()));
+            }
+            done = true;
+        }
+    }
+    split_markers(&out)
+}
+
+/// 一行（含行内按钮）的总宽度。
+fn segments_width(dc: HDC, font: HFONT, segs: &[Run], bm: &BtnMetrics) -> i32 {
+    unsafe {
+        SelectObject(dc, font);
+    }
+    let mut w = 0;
+    for r in segs {
+        match r.style {
+            Style::ButtonKill => w += bm.kill_w + bm.gap * 2,
+            Style::ButtonOpen => w += bm.open_w + bm.gap * 2,
+            Style::ButtonFreeze => w += bm.freeze_w + bm.gap * 2,
+            _ => w += text_width(dc, &r.text),
+        }
+    }
+    w
+}
+
+/// 画一行文字（含行内按钮），并记录按钮矩形。
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_segments(
+    m: &MaskDib,
+    font: HFONT,
+    btn_font: HFONT,
+    segs: &[Run],
+    x0: i32,
+    y0: i32,
+    line_px: i32,
+    max_x: i32,
+    bm: &BtnMetrics,
+    surface: &mut Surface,
+    buttons: &mut Vec<(RECT, u8)>,
+    frozen: bool,
+) {
+    SelectObject(m.dc, font);
+    SetBkMode(m.dc, TRANSPARENT);
+    let mut x = x0;
+    for run in segs {
+        if matches!(
+            run.style,
+            Style::ButtonKill | Style::ButtonOpen | Style::ButtonFreeze
+        ) {
+            // kind：0 = 打开目录，1 = 强制关闭，2 = 冻结/解冻
+            let (kind, text, bw, bg) = match run.style {
+                Style::ButtonKill => (1u8, BTN_KILL_TEXT, bm.kill_w, (168, 44, 52)),
+                Style::ButtonOpen => (0u8, BTN_OPEN_TEXT, bm.open_w, (20, 104, 122)),
+                _ => (
+                    2u8,
+                    if frozen {
+                        BTN_UNFREEZE_TEXT
+                    } else {
+                        BTN_FREEZE_TEXT
+                    },
+                    bm.freeze_w,
+                    if frozen { (24, 130, 88) } else { (40, 96, 160) },
+                ),
+            };
+            x += bm.gap;
+            if x + bw > max_x {
+                break;
+            }
+            let by = y0 + ((line_px - bm.h) / 2);
+            draw_round_rect(surface, x, by, bw, bm.h, bm.h / 2, bg, 0.92);
+            let wide: Vec<u16> = text.encode_utf16().collect();
+            SelectObject(m.dc, btn_font);
+            SetTextColor(m.dc, 0x0000_00FF);
+            let mut sz = SIZE { cx: 0, cy: 0 };
+            GetTextExtentPoint32W(m.dc, wide.as_ptr(), wide.len() as i32, &mut sz);
+            let tx = x + (bw - sz.cx) / 2;
+            let ty = by + (bm.h - sz.cy) / 2;
+            TextOutW(m.dc, tx, ty, wide.as_ptr(), wide.len() as i32);
+            SelectObject(m.dc, font);
+            buttons.push((
+                RECT {
+                    left: x,
+                    top: by,
+                    right: x + bw,
+                    bottom: by + bm.h,
+                },
+                kind,
+            ));
+            x += bw + bm.gap;
+            continue;
+        }
+        let wide: Vec<u16> = run.text.encode_utf16().collect();
+        if wide.is_empty() {
+            continue;
+        }
+        if x >= max_x {
+            break;
+        }
+        let mut sz = SIZE { cx: 0, cy: 0 };
+        GetTextExtentPoint32W(m.dc, wide.as_ptr(), wide.len() as i32, &mut sz);
+        SetTextColor(m.dc, channel_color(run.style));
+        if x + sz.cx <= max_x {
+            TextOutW(m.dc, x, y0, wide.as_ptr(), wide.len() as i32);
+            x += sz.cx;
+        } else {
+            // 放不下就逐字截断，绝不让文字溢出卡片
+            let avail = max_x - x;
+            let mut n = wide.len();
+            while n > 1 {
+                GetTextExtentPoint32W(m.dc, wide.as_ptr(), n as i32, &mut sz);
+                if sz.cx <= avail {
+                    break;
+                }
+                n -= 1;
+            }
+            if n > 0 && sz.cx <= avail {
+                TextOutW(m.dc, x, y0, wide.as_ptr(), n as i32);
+            }
+            break;
+        }
+    }
+}
+
+fn parent_dir_of(exe: &str) -> String {
+    match std::path::Path::new(exe).parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_string_lossy().to_string(),
+        _ => exe.to_string(),
+    }
+}
+
+fn clear_hits() {
+    HIT.lock().unwrap_or_else(|e| e.into_inner()).buttons.clear();
+}
+
+unsafe extern "system" fn subtitle_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_NCHITTEST => {
+            let x = (lparam as usize & 0xFFFF) as i16 as i32;
+            let y = ((lparam as usize >> 16) & 0xFFFF) as i16 as i32;
+            let mut pt = POINT { x, y };
+            ScreenToClient(hwnd, &mut pt);
+            let hit = {
+                let st = HIT.lock().unwrap_or_else(|e| e.into_inner());
+                st.buttons.iter().any(|b| {
+                    pt.x >= b.rect.left
+                        && pt.x < b.rect.right
+                        && pt.y >= b.rect.top
+                        && pt.y < b.rect.bottom
+                })
+            };
+            // 只有按钮区域接收鼠标，其余部分让鼠标穿透到下面的窗口。
+            if hit {
+                HTCLIENT as LRESULT
+            } else {
+                HTTRANSPARENT as LRESULT
+            }
+        }
+        WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
+        WM_LBUTTONDOWN => {
+            let pt = POINT {
+                x: (lparam as usize & 0xFFFF) as i16 as i32,
+                y: ((lparam as usize >> 16) & 0xFFFF) as i16 as i32,
+            };
+            let mut st = HIT.lock().unwrap_or_else(|e| e.into_inner());
+            let act = st
+                .buttons
+                .iter()
+                .find(|b| {
+                    pt.x >= b.rect.left
+                        && pt.x < b.rect.right
+                        && pt.y >= b.rect.top
+                        && pt.y < b.rect.bottom
+                })
+                .map(|b| b.action.clone());
+            if let Some(action) = act {
+                let now = Instant::now();
+                let double = st.last_down.is_some_and(|(t, lx, ly)| {
+                    now.duration_since(t) <= Duration::from_millis(500)
+                        && (lx - pt.x).abs() <= 6
+                        && (ly - pt.y).abs() <= 6
+                });
+                if double {
+                    st.last_down = None;
+                    st.pending.push(action);
+                } else {
+                    st.last_down = Some((now, pt.x, pt.y));
+                }
+            } else {
+                st.last_down = None;
+            }
+            0
+        }
+        WM_LBUTTONUP => 0,
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
 /// 字幕控制器：负责选句、去抖、淡入淡出与绘制。
 pub struct Subtitle {
     surface: Option<Surface>,
     mask: Option<MaskDib>,
     font_main: HFONT,
     font_detail: HFONT,
+    font_btn: HFONT,
     main_px: i32,
     detail_px: i32,
     scale: f32,
@@ -1591,6 +2077,7 @@ impl Subtitle {
         let detail_px = (13.5 * scale).round().max(9.0) as i32;
         let font_main = make_font(main_px, true);
         let font_detail = make_font(detail_px, false);
+        let font_btn = make_font((14.0 * scale).round().max(9.0) as i32, true);
 
         // 可用横向区域：面板在左就避开左边，在右就避开右边。
         let mut left = work.left;
@@ -1611,13 +2098,13 @@ impl Subtitle {
         let class = wide_nul(CLASS);
         let mut wc: WNDCLASSEXW = std::mem::zeroed();
         wc.cbSize = size_of::<WNDCLASSEXW>() as u32;
-        wc.lpfnWndProc = Some(DefWindowProcW);
+        wc.lpfnWndProc = Some(subtitle_wndproc);
         wc.hInstance = GetModuleHandleW(null());
         wc.lpszClassName = class.as_ptr();
         RegisterClassExW(&wc);
 
         let hwnd = CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT,
+            WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
             class.as_ptr(),
             null(),
             WS_POPUP,
@@ -1643,6 +2130,7 @@ impl Subtitle {
             mask,
             font_main,
             font_detail,
+            font_btn,
             main_px,
             detail_px,
             scale,
@@ -1657,6 +2145,21 @@ impl Subtitle {
     /// 关闭字幕显示（配置关了时每帧调用）。
     pub fn mute(&mut self) {
         self.muted = true;
+        clear_hits();
+    }
+
+    /// 取走用户在字幕上双击按钮触发的动作（由面板主线程执行）。
+    pub fn take_actions(&mut self) -> Vec<SubtitleAction> {
+        let mut st = HIT.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut st.pending)
+    }
+
+    /// 冻结状态变化后立刻重绘当前句子（让"冻结"按钮马上变成"解冻"）。
+    pub fn redraw(&mut self) {
+        if self.current.is_some() && self.surface.is_some() {
+            self.render_current();
+            self.present();
+        }
     }
 
     /// 每次新快照到达时调用：决定现在该说哪一句。
@@ -1735,6 +2238,7 @@ impl Subtitle {
         }
         if self.fade == 0.0 && !showing {
             self.current = None;
+            clear_hits();
         }
     }
 
@@ -1757,15 +2261,36 @@ impl Subtitle {
         let gap = (7.0 * scale).round() as i32;
         let line_gap = (6.0 * scale).round() as i32;
 
-        // 量字宽：先选主字体量正文，再选细节字体量第二行
-        let main_w = unsafe {
-            SelectObject(m.dc, self.font_main);
-            runs_width(m.dc, &cap.main)
+        // 行内按钮尺寸（按钮文字用 btn 字体量宽）
+        let btn_pad = (9.0 * scale).round() as i32;
+        let btn_gap = (6.0 * scale).round() as i32;
+        let btn_h = self.detail_px + (9.0 * scale).round() as i32;
+        let bm = unsafe {
+            SelectObject(m.dc, self.font_btn);
+            BtnMetrics {
+                kill_w: text_width(m.dc, BTN_KILL_TEXT) + btn_pad * 2,
+                open_w: text_width(m.dc, BTN_OPEN_TEXT) + btn_pad * 2,
+                freeze_w: text_width(m.dc, BTN_UNFREEZE_TEXT).max(text_width(m.dc, BTN_FREEZE_TEXT))
+                    + btn_pad * 2,
+                h: btn_h,
+                gap: btn_gap,
+            }
         };
-        let detail_w = unsafe {
-            SelectObject(m.dc, self.font_detail);
-            runs_width(m.dc, &cap.detail)
-        };
+        let killable = cap.target.as_ref().is_some_and(|t| t.killable);
+        let freezable = cap
+            .target
+            .as_ref()
+            .is_some_and(|t| t.freezable && !t.pids.is_empty());
+        let target_frozen = cap
+            .target
+            .as_ref()
+            .is_some_and(|t| freeze::all_frozen(&t.pids));
+        let main_segs = inject_proc_markers(&cap.main, freezable, killable);
+        let detail_segs = split_markers(&cap.detail);
+
+        // 量字宽：分别用主字体/细节字体测量两行（含行内按钮）
+        let main_w = segments_width(m.dc, self.font_main, &main_segs, &bm);
+        let detail_w = segments_width(m.dc, self.font_detail, &detail_segs, &bm);
         let inner_pad = pad_x * 2 + accent + gap;
         let content_w = main_w.max(detail_w) + inner_pad;
         let card_w = content_w.min(w - 16).max((240.0 * scale) as i32);
@@ -1797,13 +2322,82 @@ impl Subtitle {
         let main_y = card_y + ((card_h - total_h) / 2).max(0) - (2.0 * scale).round() as i32;
         let detail_y = main_y + self.main_px + line_gap;
 
+        let mut drawn: Vec<(RECT, u8)> = Vec::new();
         unsafe {
-            draw_runs(m, self.font_main, &cap.main, main_x, main_y, text_max_x);
-            if !cap.detail.is_empty() {
-                draw_runs(m, self.font_detail, &cap.detail, detail_x, detail_y, text_max_x);
+            draw_segments(
+                m,
+                self.font_main,
+                self.font_btn,
+                &main_segs,
+                main_x,
+                main_y,
+                self.main_px,
+                text_max_x,
+                &bm,
+                s,
+                &mut drawn,
+                target_frozen,
+            );
+            if !detail_segs.is_empty() {
+                draw_segments(
+                    m,
+                    self.font_detail,
+                    self.font_btn,
+                    &detail_segs,
+                    detail_x,
+                    detail_y,
+                    self.detail_px,
+                    text_max_x,
+                    &bm,
+                    s,
+                    &mut drawn,
+                    target_frozen,
+                );
             }
             s.composite_channels(m.bytes(), COLOR_MAIN, COLOR_PROG, sev_color);
         }
+
+        // 登记按钮点击区域（只有真正画出来的按钮才算）
+        let mut hits: Vec<HitButton> = Vec::new();
+        if let Some(t) = cap.target.as_ref() {
+            for (rect, kind) in drawn {
+                match kind {
+                    1 => {
+                        if t.killable && !t.pids.is_empty() {
+                            hits.push(HitButton {
+                                rect,
+                                action: SubtitleAction::KillApp {
+                                    label: t.label.clone(),
+                                    pids: t.pids.clone(),
+                                },
+                            });
+                        }
+                    }
+                    2 => {
+                        if t.freezable && !t.pids.is_empty() {
+                            hits.push(HitButton {
+                                rect,
+                                action: SubtitleAction::ToggleFreezeApp {
+                                    label: t.label.clone(),
+                                    pids: t.pids.clone(),
+                                },
+                            });
+                        }
+                    }
+                    _ => {
+                        if let Some(exe) = t.exe.as_deref() {
+                            hits.push(HitButton {
+                                rect,
+                                action: SubtitleAction::OpenFolder {
+                                    path: parent_dir_of(exe),
+                                },
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        HIT.lock().unwrap_or_else(|e| e.into_inner()).buttons = hits;
     }
 }
 
@@ -1812,6 +2406,7 @@ impl Drop for Subtitle {
         unsafe {
             DeleteObject(self.font_main);
             DeleteObject(self.font_detail);
+            DeleteObject(self.font_btn);
         }
     }
 }
@@ -1946,6 +2541,52 @@ mod tests {
         let c = compose(&s, 50.0);
         assert_eq!(c.tag, "网络");
         assert!(c.plain.contains("TCP 重传率 6.0%"), "{}", c.plain);
+    }
+
+    #[test]
+    fn stock_caption_reports_vram_and_full_disk() {
+        // 性能都正常，但显存快满 + C 盘快满时，字幕也要如实说出来，
+        // 不能只说"系统流畅"。
+        let mut s = base();
+        let mut g = crate::gpu::GpuInfo::default();
+        g.gpu_usage_percent = Some(8);
+        g.vram_used_bytes = Some(7800 * 1024 * 1024);
+        g.vram_total_bytes = Some(8192 * 1024 * 1024);
+        s.gpus.devices = vec![g];
+        let mut p = proc("llama-server.exe", Some(r"C:\AI\llama-server.exe"), 1.0, 800);
+        p.gpu_memory_bytes = Some(7600 * 1024 * 1024);
+        s.usage.dynamic.all_processes = vec![p];
+        s.disks.volumes = vec![crate::disk::VolumeInfo {
+            mount_point: r"C:\".to_string(),
+            total_bytes: 930 * 1024 * 1024 * 1024,
+            used_bytes: 750 * 1024 * 1024 * 1024,
+            available_bytes: 180 * 1024 * 1024 * 1024,
+            usage_percent: 80.6,
+            ..Default::default()
+        }];
+        let c = compose(&s, 50.0);
+        assert_eq!(c.tag, "提醒");
+        assert_eq!(c.severity, 1);
+        assert!(c.plain.contains("显存偏高"), "{}", c.plain);
+        assert!(
+            c.plain.contains("显存 95%（快满，主要是「llama-server」占用）"),
+            "{}",
+            c.plain
+        );
+        // 930 GB 的盘用到 81%（还剩 180 GB）不算问题，不应报"快满"
+        assert!(!c.plain.contains("磁盘空间偏紧"), "{}", c.plain);
+        assert!(c.plain.contains("C 盘 81%"), "{}", c.plain);
+
+        // 显存降下来后，分区用到 93% 才提示磁盘空间偏紧
+        s.gpus.devices[0].vram_used_bytes = Some(1024 * 1024 * 1024);
+        s.disks.volumes[0].usage_percent = 93.0;
+        s.disks.volumes[0].used_bytes = 865 * 1024 * 1024 * 1024;
+        s.disks.volumes[0].available_bytes = 65 * 1024 * 1024 * 1024;
+        let c = compose(&s, 50.0);
+        assert_eq!(c.tag, "提醒");
+        assert!(c.plain.contains("磁盘空间偏紧"), "{}", c.plain);
+        assert!(c.plain.contains("C 盘已用 93%"), "{}", c.plain);
+        assert!(c.plain.contains("65.0 GB"), "{}", c.plain);
     }
 
     #[test]
