@@ -55,8 +55,6 @@ const MEM_WARN: f32 = 85.0;
 const MEM_CRIT: f32 = 93.0;
 const DISK_LAT_WARN: f64 = 20.0;
 const DISK_LAT_CRIT: f64 = 50.0;
-const DISK_BUSY_WARN: f64 = 85.0;
-const DISK_BUSY_CRIT: f64 = 97.0;
 const GPU_WARN: f32 = 90.0;
 const GPU_CRIT: f32 = 97.0;
 const VRAM_WARN: f32 = 0.95;
@@ -242,21 +240,114 @@ fn ellipsis_mid(s: &str, max_chars: usize) -> String {
 /// 常见程序的中文友好名；认不出来就返回 None（用去掉 .exe 的原名）。
 fn friendly(key: &str) -> Option<&'static str> {
     Some(match key {
+        // ---- 浏览器 ----
         "chrome.exe" => "Chrome 浏览器",
         "msedge.exe" => "Edge 浏览器",
         "firefox.exe" => "Firefox 浏览器",
+        "opera.exe" => "Opera 浏览器",
+        "brave.exe" => "Brave 浏览器",
+        "360se.exe" => "360 安全浏览器",
+        "360chrome.exe" => "360 极速浏览器",
+        "qqbrowser.exe" => "QQ 浏览器",
+        "sogouexplorer.exe" => "搜狗浏览器",
+        "quark.exe" => "夸克",
+        "ucbrowser.exe" => "UC 浏览器",
+        // ---- 开发工具 ----
         "code.exe" => "VS Code",
-        "explorer.exe" => "资源管理器",
-        "doubao.exe" => "豆包",
+        "cursor.exe" => "Cursor",
+        "windsurf.exe" => "Windsurf",
+        "idea64.exe" => "IntelliJ IDEA",
+        "pycharm64.exe" => "PyCharm",
+        "webstorm64.exe" => "WebStorm",
+        "goland64.exe" => "GoLand",
+        "clion64.exe" => "CLion",
+        "rustrover64.exe" => "RustRover",
+        "devenv.exe" => "Visual Studio",
+        "studio64.exe" => "Android Studio",
+        "sublime_text.exe" => "Sublime Text",
+        "notepad++.exe" => "Notepad++",
         "trae cn.exe" => "Trae",
+        "trae.exe" => "Trae",
+        "docker desktop.exe" => "Docker Desktop",
+        "postman.exe" => "Postman",
+        "powershell.exe" | "pwsh.exe" => "PowerShell",
+        "cmd.exe" => "命令提示符",
+        "windowsterminal.exe" => "Windows 终端",
+        "mintty.exe" => "Git Bash",
+        "git-bash.exe" => "Git Bash",
+        // ---- 即时通讯 / 办公 ----
         "wechat.exe" | "weixin.exe" => "微信",
-        "qq.exe" => "QQ",
+        "wechatappex.exe" => "微信小程序",
+        "wecom.exe" | "wxwork.exe" => "企业微信",
         "dingtalk.exe" => "钉钉",
         "feishu.exe" | "lark.exe" => "飞书",
+        "qq.exe" => "QQ",
+        "tim.exe" => "TIM",
+        "doubao.exe" => "豆包",
+        "telegram.exe" => "Telegram",
+        "discord.exe" => "Discord",
+        "ms-teams.exe" | "teams.exe" => "Teams",
+        "outlook.exe" => "Outlook",
+        "foxmail.exe" => "Foxmail",
+        "winword.exe" => "Word",
+        "excel.exe" => "Excel",
+        "powerpnt.exe" => "PowerPoint",
+        "onenote.exe" => "OneNote",
+        "wps.exe" | "et.exe" | "wpp.exe" => "WPS",
+        "notepad.exe" => "记事本",
+        // ---- 媒体 / 游戏 ----
+        "potplayermini64.exe" | "potplayer.exe" => "PotPlayer",
+        "vlc.exe" => "VLC",
+        "mpv.exe" => "mpv",
+        "cloudmusic.exe" => "网易云音乐",
+        "qqmusic.exe" => "QQ 音乐",
+        "kugou.exe" => "酷狗音乐",
+        "bilibili.exe" => "哔哩哔哩",
+        "iqiyi.exe" => "爱奇艺",
+        "youku.exe" => "优酷",
+        "obs64.exe" | "obs32.exe" => "OBS",
         "steam.exe" => "Steam",
         "steamwebhelper.exe" => "Steam 网页助手",
-        "msmpeng.exe" => "Windows Defender",
-        "searchhost.exe" => "Windows 搜索",
+        "wegame.exe" => "WeGame",
+        "epicgameslauncher.exe" => "Epic Games",
+        "leagueclient.exe" => "英雄联盟客户端",
+        "league of legends.exe" => "英雄联盟",
+        "valorant-win64-shipping.exe" => "无畏契约",
+        "cs2.exe" => "CS2",
+        "dota2.exe" => "Dota 2",
+        "yuanshen.exe" => "原神",
+        "starrail.exe" => "崩坏：星穹铁道",
+        "zenlesszonezero.exe" => "绝区零",
+        "tslgame.exe" => "绝地求生",
+        // ---- 下载 / 网盘 / 工具 ----
+        "onedrive.exe" => "OneDrive",
+        "baidunetdisk.exe" => "百度网盘",
+        "aliyundrive.exe" | "adrive.exe" => "阿里云盘",
+        "nutstore.exe" => "坚果云",
+        "dropbox.exe" => "Dropbox",
+        "thunder.exe" => "迅雷",
+        "idman.exe" => "IDM",
+        "qbittorrent.exe" => "qBittorrent",
+        "motrix.exe" => "Motrix",
+        "7zfm.exe" | "7zg.exe" => "7-Zip",
+        "winrar.exe" => "WinRAR",
+        "bandizip.exe" => "Bandizip",
+        "everything.exe" => "Everything",
+        "snipaste.exe" => "Snipaste",
+        "pixpin.exe" => "PixPin",
+        "teamviewer.exe" => "TeamViewer",
+        "sunloginclient.exe" => "向日葵远程控制",
+        "todesk.exe" => "ToDesk",
+        "anydesk.exe" => "AnyDesk",
+        "msiexec.exe" => "Windows 安装程序",
+        // ---- 安全软件 ----
+        "hipsdaemon.exe" => "火绒安全服务",
+        "hipstray.exe" => "火绒安全",
+        "360tray.exe" | "360safe.exe" => "360 安全卫士",
+        "zhudongfangyu.exe" => "360 主动防御",
+        "qqpcmgr.exe" => "腾讯电脑管家",
+        // ---- 系统进程 ----
+        "explorer.exe" => "资源管理器",
         "dwm.exe" => "桌面窗口管理器",
         "system" => "系统内核",
         "registry" => "注册表",
@@ -265,31 +356,55 @@ fn friendly(key: &str) -> Option<&'static str> {
         "csrss.exe" => "客户端服务",
         "svchost.exe" => "系统服务宿主",
         "taskmgr.exe" => "任务管理器",
-        "powershell.exe" | "pwsh.exe" => "PowerShell",
-        "cmd.exe" => "命令提示符",
-        "windowsterminal.exe" => "Windows 终端",
+        "msmpeng.exe" => "Windows Defender",
+        "mpdefendercoreservice.exe" => "Windows Defender 核心服务",
+        "nissrv.exe" => "Windows Defender 网络检查",
         "securityhealthservice.exe" => "Windows 安全中心",
-        "audiodg.exe" => "音频引擎",
-        "nvidia container" => "NVIDIA 服务",
-        "nvcontainer.exe" => "NVIDIA 服务",
+        "tiworker.exe" => "Windows 更新安装器",
+        "trustedinstaller.exe" => "Windows 更新服务",
+        "wuauclt.exe" | "usoclient.exe" => "Windows 更新",
+        "searchindexer.exe" => "Windows 搜索索引",
+        "searchhost.exe" | "searchapp.exe" => "Windows 搜索",
+        "runtimebroker.exe" => "系统权限代理",
+        "sihost.exe" => "系统外壳宿主",
+        "startmenuexperiencehost.exe" => "开始菜单",
+        "shellexperiencehost.exe" => "系统外壳界面",
         "applicationframehost.exe" => "应用框架",
-        "searchapp.exe" => "Windows 搜索",
         "textinputhost.exe" => "输入法",
         "ctfmon.exe" => "输入法",
-        "sogoucloud.exe" => "搜狗输入法",
-        "qqpinyin.exe" => "QQ 输入法",
-        "wps.exe" | "et.exe" | "wpp.exe" => "WPS",
-        "winword.exe" => "Word",
-        "excel.exe" => "Excel",
-        "powerpnt.exe" => "PowerPoint",
-        "notepad.exe" => "记事本",
-        "obs64.exe" => "OBS",
-        "potplayermini64.exe" => "PotPlayer",
-        "cloudmusic.exe" => "网易云音乐",
-        "qqmusic.exe" => "QQ 音乐",
-        "bilibili.exe" => "哔哩哔哩",
+        "audiodg.exe" => "音频引擎",
+        "dllhost.exe" => "组件宿主",
+        "spoolsv.exe" => "打印服务",
+        "taskhostw.exe" => "任务宿主",
+        "fontdrvhost.exe" => "字体驱动宿主",
+        "nvidia container" | "nvcontainer.exe" => "NVIDIA 服务",
+        "armourycrate.exe" => "奥创中心",
+        "lghub.exe" => "罗技 G HUB",
         "msedgewebview2.exe" => "WebView2",
         "updater.exe" => "更新程序",
+        _ => return None,
+    })
+}
+
+/// 某些程序在占用资源时，能直接说"它在干什么"的场景化措辞。
+fn activity(key: &str) -> Option<&'static str> {
+    Some(match key {
+        "msmpeng.exe" | "mpdefendercoreservice.exe" | "nissrv.exe" => "正在扫描文件",
+        "tiworker.exe" | "trustedinstaller.exe" | "wuauclt.exe" | "usoclient.exe" => {
+            "正在安装系统更新"
+        }
+        "searchindexer.exe" => "正在建立搜索索引",
+        "memory compression" => "正在压缩内存",
+        "system" => "正在处理内核任务",
+        "explorer.exe" => "正在刷新桌面与文件列表",
+        "wechatappex.exe" => "是微信的小程序进程",
+        "steamwebhelper.exe" => "正在渲染 Steam 页面",
+        "runtimebroker.exe" => "正在转发应用权限请求",
+        "svchost.exe" => "正在承载系统服务",
+        "wslservice.exe" | "vmmemwsl.exe" => "正在运行 WSL 虚拟机",
+        "docker desktop.exe" => "正在运行容器环境",
+        "code.exe" => "正在索引代码或装扩展",
+        "chrome.exe" | "msedge.exe" | "firefox.exe" => "正在渲染网页",
         _ => return None,
     })
 }
@@ -597,8 +712,12 @@ pub fn compose(snap: &Snapshot, frame_interval_ms: f64) -> Caption {
     let cpu_warn = cpu >= CPU_WARN;
     let mem_crit = mem >= MEM_CRIT;
     let mem_warn = mem >= MEM_WARN;
-    let disk_crit = disk_lat >= DISK_LAT_CRIT || disk_busy >= DISK_BUSY_CRIT;
-    let disk_warn = disk_lat >= DISK_LAT_WARN || disk_busy >= DISK_BUSY_WARN || disk_q >= 3.0;
+    // 磁盘是否真"卡"看响应延迟：SSD 高忙但延迟几毫秒其实无感；
+    // 队列长、利用率高只有在延迟也被抬高时才算数。
+    let disk_crit = disk_lat >= DISK_LAT_CRIT || (disk_q >= 8.0 && disk_lat >= 20.0);
+    let disk_warn = disk_lat >= DISK_LAT_WARN
+        || (disk_q >= 4.0 && disk_lat >= 10.0)
+        || (disk_busy >= 95.0 && disk_lat >= 10.0);
     let gpu_crit = gpu >= GPU_CRIT || (vram >= VRAM_CRIT && gpu >= 60.0);
     let gpu_warn = gpu >= GPU_WARN || (vram >= VRAM_WARN && gpu >= 30.0);
     let net_crit = (retrans_active && retrans >= NET_RETRANS_CRIT)
@@ -723,7 +842,7 @@ fn cpu_caption(ctx: &Ctx, culprits: &[usize], crit: bool, prio: u32) -> Caption 
     if culprits.is_empty() {
         body.push(r_main("CPU 占用偏高（"));
         body.push(r_metric(pct(ctx.cpu)));
-        body.push(r_main("），但没发现明显的大户"));
+        body.push(r_main("），正在确认是哪个程序"));
     } else if culprits.len() == 1 {
         let a = &ctx.apps[culprits[0]];
         key_names.push(prog_label(a));
@@ -739,6 +858,10 @@ fn cpu_caption(ctx: &Ctx, culprits: &[usize], crit: bool, prio: u32) -> Caption 
         body.push(r_main(" CPU"));
         if a.count > 1 {
             body.push(r_main(format!("（{} 个进程）", a.count)));
+        }
+        if let Some(act) = activity(&a.key) {
+            body.push(r_main("，"));
+            body.push(r_main(act));
         }
         body.push(r_main("，是当前最吃 CPU 的程序"));
     } else {
@@ -773,7 +896,7 @@ fn mem_caption(ctx: &Ctx, culprits: &[usize], crit: bool, prio: u32) -> Caption 
     if culprits.is_empty() {
         body.push(r_main("内存使用率已达 "));
         body.push(r_metric(pct(ctx.mem)));
-        body.push(r_main("，但没发现明显的大户"));
+        body.push(r_main("，正在确认是哪个程序"));
     } else if culprits.len() == 1 {
         let a = &ctx.apps[culprits[0]];
         key_names.push(prog_label(a));
@@ -789,6 +912,10 @@ fn mem_caption(ctx: &Ctx, culprits: &[usize], crit: bool, prio: u32) -> Caption 
             let share = (a.mem as f64 / ctx.mem_total as f64 * 100.0) as f32;
             body.push(r_metric(pct(share)));
             body.push(r_main("）"));
+        }
+        if let Some(act) = activity(&a.key) {
+            body.push(r_main("，"));
+            body.push(r_main(act));
         }
         body.push(r_main("，内存使用率已达 "));
         body.push(r_metric(pct(ctx.mem)));
@@ -885,7 +1012,12 @@ fn disk_caption(ctx: &Ctx, culprits: &[usize], crit: bool, prio: u32) -> Caption
         body.push(r_prog(format!("「{}」", prog_label(a))));
         body.push(r_main("正在大量读写磁盘（"));
         body.push(r_metric(fmt_rate(a.disk)));
-        body.push(r_main("），"));
+        body.push(r_main("）"));
+        if let Some(act) = activity(&a.key) {
+            body.push(r_main("，"));
+            body.push(r_main(act));
+        }
+        body.push(r_main("，"));
         body.push(r_main(cond.clone()));
         body.push(r_main("，打开文件会变慢"));
     } else {
@@ -1716,6 +1848,25 @@ mod tests {
         assert_eq!(c.tag, "正常");
         assert!(c.plain.contains("系统流畅"), "{}", c.plain);
         assert!(c.plain.contains("CPU 10%"), "{}", c.plain);
+    }
+
+    #[test]
+    fn disk_high_busy_low_latency_is_not_a_problem() {
+        // SSD 满载但每次传输只要 5 毫秒，实际体验并不卡，不应报磁盘告警。
+        let mut s = base();
+        let mut io = DiskIo::default();
+        io.avg_transfer_ms = Some(5.0);
+        io.avg_queue_length = Some(4.1);
+        io.percent_busy = Some(100.0);
+        s.disks = DiskInfo {
+            physical: vec![PhysicalDisk { io, ..Default::default() }],
+            ..Default::default()
+        };
+        let mut p = proc("Feishu.exe", Some(r"C:\Users\a\Feishu.exe"), 5.0, 500);
+        p.disk_read_bytes_per_sec = 7.5 * 1024.0 * 1024.0;
+        s.usage.dynamic.all_processes = vec![p];
+        let c = compose(&s, 50.0);
+        assert_ne!(c.tag, "磁盘", "{}", c.plain);
     }
 
     #[test]
