@@ -139,7 +139,52 @@ impl Surface {
         self.rect_raw(x, y, w, h, c, a);
     }
 
-    pub(super) unsafe fn present(&mut self) {
+    /// 把一张同尺寸的三通道灰度文字遮罩合成到缓冲上（标准 src-over，预乘 ARGB）。
+    ///
+    /// 遮罩来自 GDI 文字绘制：红通道是正文、绿通道是程序名、蓝通道是指标数值。
+    /// 这样一次 GDI 绘制就能得到三种颜色的混合文字，不需要逐段重画。
+    pub(super) fn composite_channels(
+        &mut self,
+        mask: &[u8],
+        main: (u8, u8, u8),
+        prog: (u8, u8, u8),
+        metric: (u8, u8, u8),
+    ) {
+        let n = (self.w as usize) * (self.h as usize);
+        if mask.len() < n * 4 {
+            return;
+        }
+        for i in 0..n {
+            let r = mask[i * 4 + 2] as u32; // 红通道：正文（含暗色的第二行）
+            let g = mask[i * 4 + 1] as u32; // 绿通道：程序名
+            let b = mask[i * 4] as u32; // 蓝通道：指标数值
+            if (r | g | b) == 0 {
+                continue;
+            }
+            // 三通道互不重叠：直接线性叠加成预乘源颜色。
+            let sr = (r * main.0 as u32 + g * prog.0 as u32 + b * metric.0 as u32) / 255;
+            let sg = (r * main.1 as u32 + g * prog.1 as u32 + b * metric.1 as u32) / 255;
+            let sb = (r * main.2 as u32 + g * prog.2 as u32 + b * metric.2 as u32) / 255;
+            let sa = r.max(g).max(b);
+            unsafe {
+                let p = *self.bits.add(i);
+                let da = (p >> 24) & 0xFF;
+                let dr = (p >> 16) & 0xFF;
+                let dg = (p >> 8) & 0xFF;
+                let db = p & 0xFF;
+                // src-over：dst = src + dst * (1 - a_src)
+                let inv = 255 - sa;
+                let na = (sa + da * inv / 255).min(255);
+                let nr = (sr + dr * inv / 255).min(255);
+                let ng = (sg + dg * inv / 255).min(255);
+                let nb = (sb + db * inv / 255).min(255);
+                *self.bits.add(i) = (na << 24) | (nr << 16) | (ng << 8) | nb;
+            }
+        }
+    }
+
+    /// 以指定整体不透明度提交（0~255）：用于做淡入淡出，不需要重画位图。
+    pub(super) unsafe fn present_alpha(&mut self, alpha: u8) {
         let dst = POINT { x: self.x, y: self.y };
         let size = SIZE {
             cx: self.w,
@@ -149,7 +194,7 @@ impl Surface {
         let blend = BLENDFUNCTION {
             BlendOp: 0,
             BlendFlags: 0,
-            SourceConstantAlpha: 255,
+            SourceConstantAlpha: alpha,
             AlphaFormat: 1,
         };
         UpdateLayeredWindow(
@@ -167,6 +212,10 @@ impl Surface {
             ShowWindow(self.hwnd, SW_SHOWNA);
             self.shown = true;
         }
+    }
+
+    pub(super) unsafe fn present(&mut self) {
+        self.present_alpha(255);
     }
 
     pub(super) unsafe fn hide(&mut self) {

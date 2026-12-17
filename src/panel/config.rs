@@ -63,8 +63,8 @@ pub struct PanelConfig {
     pub fx_intensity: u32,
     /// 特效速度档位：0=慢 1=中 2=快
     pub fx_speed: u32,
-    /// 桌面车间（把系统卡顿画成流水线）是否显示。
-    pub workshop: bool,
+    /// 一句话状态字幕（把"谁在占用什么、导致什么"自动拼成一句话显示在桌面底部）是否显示。
+    pub subtitle: bool,
 }
 
 impl Default for PanelConfig {
@@ -94,7 +94,7 @@ impl Default for PanelConfig {
             fx_size: vec![1; 9],
             fx_intensity: 1,
             fx_speed: 1,
-            workshop: true,
+            subtitle: true,
         }
     }
 }

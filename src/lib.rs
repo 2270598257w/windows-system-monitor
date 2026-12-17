@@ -365,7 +365,10 @@ impl SysMon {
                     .with_memory()
                     .with_disk_usage()
                     .with_gpu_usage()
-                    .with_gpu_memory(),
+                    .with_gpu_memory()
+                    // 进程的可执行路径只在第一次见到时读一次，后续不再查询，几乎零开销；
+                    // 字幕与"双击打开资源管理器"都需要它。
+                    .with_exe(sysinfo::UpdateKind::OnlyIfNotSet),
             );
         }
         self.sys.refresh_cpu_usage();
