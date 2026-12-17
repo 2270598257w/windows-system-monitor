@@ -2068,7 +2068,46 @@ pub struct Subtitle {
     muted: bool,
 }
 
+/// 字幕在工作区底部正中（避开面板一侧）的位置与尺寸。
+fn compute_geometry(work: &RECT, panel_x: i32, panel_w: i32, scale: f32) -> (i32, i32, i32, i32) {
+    let mut left = work.left;
+    let mut right = work.right;
+    if panel_x <= work.left + 8 {
+        left = panel_x + panel_w + 8;
+    } else if panel_x + panel_w >= work.right - 8 {
+        right = panel_x - 8;
+    }
+    let avail = (right - left).max(1);
+    let w = ((1320.0 * scale).round() as i32)
+        .min(avail)
+        .max(300.min(avail));
+    let h = (104.0 * scale).round() as i32;
+    let x = left + (avail - w) / 2;
+    let y = work.bottom - h - (18.0 * scale).round() as i32;
+    (x, y, w, h)
+}
+
 impl Subtitle {
+    /// 工作区尺寸变化（分辨率切换 / 任务栏变化）后，把字幕重新贴回屏幕底部。
+    pub fn relayout(&mut self, work: &RECT, panel_x: i32, panel_w: i32) {
+        let (x, y, w, h) = compute_geometry(work, panel_x, panel_w, self.scale);
+        let Some(hwnd) = self.surface.as_ref().map(|s| s.hwnd) else {
+            return;
+        };
+        unsafe {
+            SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+            if let Some(new_surface) = Surface::new(hwnd, x, y, w, h) {
+                self.surface = Some(new_surface);
+            }
+            self.mask = MaskDib::new(w, h);
+        }
+        clear_hits();
+        if self.current.is_some() {
+            self.render_current();
+            self.present();
+        }
+    }
+
     /// 在工作区底部正中（避开面板一侧）创建字幕层；创建失败时退化为空控制器。
     pub unsafe fn new(work: &RECT, panel_x: i32, panel_w: i32) -> Self {
         let dpi = screen_dpi().max(96);
@@ -2079,21 +2118,7 @@ impl Subtitle {
         let font_detail = make_font(detail_px, false);
         let font_btn = make_font((14.0 * scale).round().max(9.0) as i32, true);
 
-        // 可用横向区域：面板在左就避开左边，在右就避开右边。
-        let mut left = work.left;
-        let mut right = work.right;
-        if panel_x <= work.left + 8 {
-            left = panel_x + panel_w + 8;
-        } else if panel_x + panel_w >= work.right - 8 {
-            right = panel_x - 8;
-        }
-        let avail = (right - left).max(1);
-        let w = ((1320.0 * scale).round() as i32)
-            .min(avail)
-            .max(300.min(avail));
-        let h = (104.0 * scale).round() as i32;
-        let x = left + (avail - w) / 2;
-        let y = work.bottom - h - (18.0 * scale).round() as i32;
+        let (x, y, w, h) = compute_geometry(work, panel_x, panel_w, scale);
 
         let class = wide_nul(CLASS);
         let mut wc: WNDCLASSEXW = std::mem::zeroed();

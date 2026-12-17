@@ -411,6 +411,8 @@ unsafe fn layout(app: &mut App) {
         SWP_NOACTIVATE | SWP_SHOWWINDOW,
     );
     app.panel_layer.resize(panel_x, 0, panel_w, app.screen_h);
+    // 分辨率 / 任务栏变化时字幕窗口也要跟着重新贴底，否则会跑到屏幕外面"消失"。
+    app.subtitle.relayout(&work, panel_x, panel_w);
 
     let k = app.scale;
     let bar_win_w = ((VOL_WIN_W as f32 * k).round() as i32).max(10);
