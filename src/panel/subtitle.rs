@@ -66,8 +66,10 @@ const NET_RETRANS_MIN_TRAFFIC: f64 = 512.0 * 1024.0;
 const NET_RETRANS_MIN_PPS: f64 = 10.0;
 const GPU_WARN: f32 = 90.0;
 const GPU_CRIT: f32 = 97.0;
-const VRAM_WARN: f32 = 0.95;
-const VRAM_CRIT: f32 = 0.98;
+/// 显存阈值定得很高：本地模型/游戏会长期把显存占到 90% 以上，那是正常状态；
+/// 只有真的快不够用（97% / 99%）并且 GPU 同时在忙时才搭着说一句。
+const VRAM_WARN: f32 = 0.97;
+const VRAM_CRIT: f32 = 0.99;
 const NET_RETRANS_WARN: f64 = 0.02;
 const NET_RETRANS_CRIT: f64 = 0.05;
 const NET_LAT_WARN: f64 = 150.0;
@@ -2014,7 +2016,8 @@ mod tests {
     }
 
     #[test]
-    fn gpu_vram_pressure_without_full_gpu() {
+    fn gpu_resident_vram_is_not_alarming() {
+        // 本地模型常驻显存 95%、GPU 只有 67%：属于正常状态，不该报显卡问题。
         let mut s = base();
         let mut g = crate::gpu::GpuInfo::default();
         g.gpu_usage_percent = Some(67);
@@ -2024,6 +2027,11 @@ mod tests {
         let mut p = proc("llama-server.exe", Some(r"C:\AI\llama-server.exe"), 5.0, 800);
         p.gpu_usage_percent = Some(60.0);
         s.usage.dynamic.all_processes = vec![p];
+        let c = compose(&s, 50.0);
+        assert_ne!(c.tag, "显卡", "{}", c.plain);
+
+        // 显存真的见底（99.4%）且 GPU 在忙时才算问题。
+        s.gpus.devices[0].vram_used_bytes = Some(8140 * 1024 * 1024);
         let c = compose(&s, 50.0);
         assert_eq!(c.tag, "显卡");
         assert!(c.plain.contains("显存快满了"), "{}", c.plain);

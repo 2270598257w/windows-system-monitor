@@ -39,6 +39,18 @@ impl Level {
         }
     }
 
+    /// 显存分级：显存本来就是"拿来用满"的（本地模型、游戏会长期占着 90% 以上），
+    /// 只有逼近 100%、随时可能不够用时才提醒，避免常驻模型一直顶着红灯。
+    pub fn vram_level(pct: f32) -> Self {
+        if pct >= 99.0 {
+            Self::Danger
+        } else if pct >= 97.0 {
+            Self::Warn
+        } else {
+            Self::Safe
+        }
+    }
+
     /// 按"当前值 / 上限"分级（速度类的上限是本次开机历史峰值）。
     pub fn from_ratio(value: f64, scale: f64) -> Self {
         if scale <= 0.0 {
@@ -1083,7 +1095,7 @@ pub fn build_strip(s: &Snapshot, hist: &History, peaks: &mut Peaks) -> Vec<Strip
 
     let cpu_level = Level::from_percent(s.cpu.usage_percent);
     let mem_level = Level::from_percent(s.memory.load_percent as f32);
-    let vram_level = Level::from_percent(vram_pct);
+    let vram_level = Level::vram_level(vram_pct);
     let gpu_level = Level::from_percent(gpu_pct);
 
     // 异常时才显示的详细信息
@@ -1513,7 +1525,7 @@ pub fn build(s: &Snapshot, extra: &mut Extra<'_>, hist: &History) -> Vec<Line> {
                     total as f64 / 1_073_741_824.0
                 ),
             );
-            bar.level = Level::from_percent(ratio * 100.0);
+            bar.level = Level::vram_level(ratio * 100.0);
             out.push(bar);
         }
         // 温度 / 功耗 / 频率：只显示拿到的字段，拿不到就整行不出现（不留一排 "-"）
