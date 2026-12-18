@@ -28,9 +28,11 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, GetForegroundWindow, GetWindowThreadProcessId, HTCLIENT,
-    HTTRANSPARENT, HWND_TOPMOST, MA_NOACTIVATE, RegisterClassExW, SWP_NOACTIVATE, SetWindowPos,
-    WNDCLASSEXW, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_NCHITTEST, WS_EX_LAYERED,
+    CreateWindowExW, DefWindowProcW, EnumChildWindows, FindWindowW, GetClassNameW,
+    GetCursorPos, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, HTCLIENT,
+    HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IsWindowVisible, LoadCursorW,
+    MA_NOACTIVATE, RegisterClassExW, SWP_NOACTIVATE, SetCursor, SetWindowPos, WNDCLASSEXW,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_SETCURSOR, WS_EX_LAYERED,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
@@ -2012,6 +2014,24 @@ unsafe extern "system" fn subtitle_wndproc(
             }
         }
         WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
+        WM_SETCURSOR => {
+            // 只有移到行内按钮上才变成小手，其余位置保持普通箭头。
+            let mut pt = POINT { x: 0, y: 0 };
+            GetCursorPos(&mut pt);
+            ScreenToClient(hwnd, &mut pt);
+            let over = {
+                let st = HIT.lock().unwrap_or_else(|e| e.into_inner());
+                st.buttons.iter().any(|b| {
+                    pt.x >= b.rect.left
+                        && pt.x < b.rect.right
+                        && pt.y >= b.rect.top
+                        && pt.y < b.rect.bottom
+                })
+            };
+            let cur = LoadCursorW(null_mut(), if over { IDC_HAND } else { IDC_ARROW });
+            SetCursor(cur);
+            1
+        }
         WM_LBUTTONDOWN => {
             let pt = POINT {
                 x: (lparam as usize & 0xFFFF) as i16 as i32,
@@ -2060,7 +2080,10 @@ pub struct Subtitle {
     font_btn: HFONT,
     main_px: i32,
     detail_px: i32,
+    btn_px: i32,
     scale: f32,
+    /// 是否贴在系统任务栏的图标空档里（否则退回悬浮在任务栏上方）。
+    taskbar: bool,
     current: Option<Caption>,
     current_since: Instant,
     last_refresh: Instant,
@@ -2068,8 +2091,135 @@ pub struct Subtitle {
     muted: bool,
 }
 
-/// 字幕在工作区底部正中（避开面板一侧）的位置与尺寸。
-fn compute_geometry(work: &RECT, panel_x: i32, panel_w: i32, scale: f32) -> (i32, i32, i32, i32) {
+#[derive(Clone, Copy)]
+struct Geom {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    taskbar: bool,
+    main_px: i32,
+    detail_px: i32,
+    btn_px: i32,
+}
+
+/// 找出系统任务栏上"没有图标"的最大空档（在图标区与系统托盘之间，自适应图标位置）。
+/// 返回 (任务栏矩形, 空档矩形)。
+unsafe fn taskbar_free_gap(work: &RECT) -> Option<(RECT, RECT)> {
+    let cls = wide_nul("Shell_TrayWnd");
+    let tray = FindWindowW(cls.as_ptr(), null());
+    if tray.is_null() || IsWindowVisible(tray) == 0 {
+        return None;
+    }
+    let mut tb: RECT = std::mem::zeroed();
+    if GetWindowRect(tray, &mut tb) == 0 {
+        return None;
+    }
+    let tw = tb.right - tb.left;
+    let th = tb.bottom - tb.top;
+    // 只处理水平贴在屏幕底/顶的任务栏；自动隐藏时工作区与任务栏不再相邻，退回悬浮模式。
+    if th < 24 || th > 96 || tw < th * 4 {
+        return None;
+    }
+    let at_bottom = (tb.top - work.bottom).abs() <= 2;
+    let at_top = (tb.bottom - work.top).abs() <= 2;
+    if !at_bottom && !at_top {
+        return None;
+    }
+
+    struct Acc {
+        icons: Option<RECT>,
+        tray: Option<RECT>,
+    }
+    unsafe extern "system" fn cb(h: HWND, l: LPARAM) -> i32 {
+        let acc = &mut *(l as *mut Acc);
+        let mut buf = [0u16; 128];
+        let n = GetClassNameW(h, buf.as_mut_ptr(), buf.len() as i32);
+        if n <= 0 {
+            return 1;
+        }
+        let cls = String::from_utf16_lossy(&buf[..n as usize]);
+        if cls == "MSTaskSwWClass" || cls == "ReBarWindow32" {
+            let mut r: RECT = std::mem::zeroed();
+            if IsWindowVisible(h) != 0 && GetWindowRect(h, &mut r) != 0 && r.right > r.left {
+                acc.icons = Some(match acc.icons {
+                    None => r,
+                    Some(o) => RECT {
+                        left: o.left.min(r.left),
+                        top: o.top.min(r.top),
+                        right: o.right.max(r.right),
+                        bottom: o.bottom.max(r.bottom),
+                    },
+                });
+            }
+        } else if cls == "TrayNotifyWnd" {
+            let mut r: RECT = std::mem::zeroed();
+            if GetWindowRect(h, &mut r) != 0 && r.right > r.left {
+                acc.tray = Some(r);
+            }
+        }
+        1
+    }
+    let mut acc = Acc {
+        icons: None,
+        tray: None,
+    };
+    EnumChildWindows(tray, Some(cb), &mut acc as *mut _ as LPARAM);
+    let tray_r = acc.tray?;
+
+    // 左边留出"开始"按钮区域，右边到系统托盘左沿为止。
+    let start_w = (56.0 * (th as f32 / 48.0)).round() as i32;
+    let usable_left = tb.left + start_w;
+    let usable_right = tray_r.left.min(tb.right);
+    if usable_right - usable_left < 120 {
+        return None;
+    }
+    // 图标区左右两侧都可能是空档，取更宽的那一块；图标变多/右移时这块会被挤小。
+    let (l, r) = if let Some(ic) = acc.icons {
+        let candidates = [
+            (usable_left, ic.left.clamp(usable_left, usable_right)),
+            (ic.right.clamp(usable_left, usable_right), usable_right),
+        ];
+        let best = candidates
+            .into_iter()
+            .max_by_key(|(a, b)| (b - a).max(0))?;
+        best
+    } else {
+        (usable_left, usable_right)
+    };
+    if r - l < 260 {
+        return None;
+    }
+    Some((
+        tb,
+        RECT {
+            left: l,
+            top: tb.top,
+            right: r,
+            bottom: tb.bottom,
+        },
+    ))
+}
+
+/// 计算字幕窗口的位置、尺寸与字号：
+/// 优先贴进系统任务栏图标空档（自适应被图标挤占），找不到任务栏时退回悬浮在底部。
+fn compute_geometry(work: &RECT, panel_x: i32, panel_w: i32, scale: f32) -> Geom {
+    if let Some((tb, gap)) = unsafe { taskbar_free_gap(work) } {
+        let th = tb.bottom - tb.top;
+        let h = (th - 4).max(28);
+        let main_px = (h as f32 * 0.40).round().clamp(13.0, 20.0) as i32;
+        let detail_px = (h as f32 * 0.27).round().clamp(10.0, 15.0) as i32;
+        return Geom {
+            x: gap.left + 4,
+            y: tb.top + 2,
+            w: (gap.right - gap.left - 8).max(120),
+            h,
+            taskbar: true,
+            main_px,
+            detail_px,
+            btn_px: detail_px.max(11),
+        };
+    }
     let mut left = work.left;
     let mut right = work.right;
     if panel_x <= work.left + 8 {
@@ -2082,24 +2232,63 @@ fn compute_geometry(work: &RECT, panel_x: i32, panel_w: i32, scale: f32) -> (i32
         .min(avail)
         .max(300.min(avail));
     let h = (104.0 * scale).round() as i32;
-    let x = left + (avail - w) / 2;
-    let y = work.bottom - h - (18.0 * scale).round() as i32;
-    (x, y, w, h)
+    Geom {
+        x: left + (avail - w) / 2,
+        y: work.bottom - h - (18.0 * scale).round() as i32,
+        w,
+        h,
+        taskbar: false,
+        main_px: (22.0 * scale).round().max(12.0) as i32,
+        detail_px: (13.5 * scale).round().max(9.0) as i32,
+        btn_px: (14.0 * scale).round().max(9.0) as i32,
+    }
 }
 
 impl Subtitle {
-    /// 工作区尺寸变化（分辨率切换 / 任务栏变化）后，把字幕重新贴回屏幕底部。
+    /// 工作区尺寸变化（分辨率切换 / 任务栏变化 / 图标位置变化）后重新贴合任务栏空档。
     pub fn relayout(&mut self, work: &RECT, panel_x: i32, panel_w: i32) {
-        let (x, y, w, h) = compute_geometry(work, panel_x, panel_w, self.scale);
+        let g = compute_geometry(work, panel_x, panel_w, self.scale);
         let Some(hwnd) = self.surface.as_ref().map(|s| s.hwnd) else {
             return;
         };
+        let mut fonts_changed = false;
+        if g.main_px != self.main_px || g.detail_px != self.detail_px || g.btn_px != self.btn_px {
+            let (new_main, new_detail, new_btn) = unsafe {
+                (
+                    make_font(g.main_px, true),
+                    make_font(g.detail_px, false),
+                    make_font(g.btn_px, true),
+                )
+            };
+            unsafe {
+                DeleteObject(self.font_main);
+                DeleteObject(self.font_detail);
+                DeleteObject(self.font_btn);
+            }
+            self.font_main = new_main;
+            self.font_detail = new_detail;
+            self.font_btn = new_btn;
+            self.main_px = g.main_px;
+            self.detail_px = g.detail_px;
+            self.btn_px = g.btn_px;
+            fonts_changed = true;
+        }
+        if g.taskbar == self.taskbar && g.x == self.surface.as_ref().map(|s| s.x).unwrap_or(g.x)
+            && g.y == self.surface.as_ref().map(|s| s.y).unwrap_or(g.y)
+            && g.w == self.surface.as_ref().map(|s| s.w).unwrap_or(g.w)
+            && g.h == self.surface.as_ref().map(|s| s.h).unwrap_or(g.h)
+            && !fonts_changed
+        {
+            return;
+        }
+        self.taskbar = g.taskbar;
         unsafe {
-            SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
-            if let Some(new_surface) = Surface::new(hwnd, x, y, w, h) {
+            // 任务栏本身也是置顶窗口；重新 SetWindowPos 保证字幕压在任务栏上面。
+            SetWindowPos(hwnd, HWND_TOPMOST, g.x, g.y, g.w, g.h, SWP_NOACTIVATE);
+            if let Some(new_surface) = Surface::new(hwnd, g.x, g.y, g.w, g.h) {
                 self.surface = Some(new_surface);
             }
-            self.mask = MaskDib::new(w, h);
+            self.mask = MaskDib::new(g.w, g.h);
         }
         clear_hits();
         if self.current.is_some() {
@@ -2108,17 +2297,19 @@ impl Subtitle {
         }
     }
 
-    /// 在工作区底部正中（避开面板一侧）创建字幕层；创建失败时退化为空控制器。
+    /// 在工作区底部创建字幕层：优先融进系统任务栏图标空档，否则悬浮在任务栏上方。
     pub unsafe fn new(work: &RECT, panel_x: i32, panel_w: i32) -> Self {
         let dpi = screen_dpi().max(96);
         let scale = dpi as f32 / 96.0;
-        let main_px = (22.0 * scale).round().max(12.0) as i32;
-        let detail_px = (13.5 * scale).round().max(9.0) as i32;
+        let g = compute_geometry(work, panel_x, panel_w, scale);
+        let main_px = g.main_px;
+        let detail_px = g.detail_px;
+        let btn_px = g.btn_px;
+        let taskbar = g.taskbar;
+        let (x, y, w, h) = (g.x, g.y, g.w, g.h);
         let font_main = make_font(main_px, true);
         let font_detail = make_font(detail_px, false);
-        let font_btn = make_font((14.0 * scale).round().max(9.0) as i32, true);
-
-        let (x, y, w, h) = compute_geometry(work, panel_x, panel_w, scale);
+        let font_btn = make_font(btn_px, true);
 
         let class = wide_nul(CLASS);
         let mut wc: WNDCLASSEXW = std::mem::zeroed();
@@ -2158,7 +2349,9 @@ impl Subtitle {
             font_btn,
             main_px,
             detail_px,
+            btn_px,
             scale,
+            taskbar,
             current: None,
             current_since: Instant::now(),
             last_refresh: Instant::now(),
@@ -2281,15 +2474,44 @@ impl Subtitle {
         s.clear();
 
         let scale = self.scale;
-        let pad_x = (30.0 * scale).round() as i32;
-        let accent = (4.0 * scale).round().max(3.0) as i32;
-        let gap = (7.0 * scale).round() as i32;
-        let line_gap = (6.0 * scale).round() as i32;
+        let taskbar = self.taskbar;
+        let pad_x = if taskbar {
+            10
+        } else {
+            (30.0 * scale).round() as i32
+        };
+        let accent = if taskbar {
+            3
+        } else {
+            (4.0 * scale).round().max(3.0) as i32
+        };
+        let gap = if taskbar {
+            5
+        } else {
+            (7.0 * scale).round() as i32
+        };
+        let line_gap = if taskbar {
+            1
+        } else {
+            (6.0 * scale).round() as i32
+        };
 
         // 行内按钮尺寸（按钮文字用 btn 字体量宽）
-        let btn_pad = (9.0 * scale).round() as i32;
-        let btn_gap = (6.0 * scale).round() as i32;
-        let btn_h = self.detail_px + (9.0 * scale).round() as i32;
+        let btn_pad = if taskbar {
+            5
+        } else {
+            (9.0 * scale).round() as i32
+        };
+        let btn_gap = if taskbar {
+            3
+        } else {
+            (6.0 * scale).round() as i32
+        };
+        let btn_h = if taskbar {
+            self.detail_px + 5
+        } else {
+            self.detail_px + (9.0 * scale).round() as i32
+        };
         let bm = unsafe {
             SelectObject(m.dc, self.font_btn);
             BtnMetrics {
@@ -2317,18 +2539,29 @@ impl Subtitle {
         let main_w = segments_width(m.dc, self.font_main, &main_segs, &bm);
         let detail_w = segments_width(m.dc, self.font_detail, &detail_segs, &bm);
         let inner_pad = pad_x * 2 + accent + gap;
-        let content_w = main_w.max(detail_w) + inner_pad;
-        let card_w = content_w.min(w - 16).max((240.0 * scale) as i32);
-        let card_h = (h - (12.0 * scale).round() as i32).max(40);
-        let card_x = (w - card_w) / 2;
-        let card_y = (h - card_h) / 2;
+        let (card_x, card_y, card_w, card_h, radius, bg_alpha) = if taskbar {
+            // 任务栏模式：铺满空档区域，像任务栏本身的一段；图标挤过来时窗口变窄、文字自动截断。
+            (
+                1,
+                1,
+                (w - 2).max(80),
+                (h - 2).max(24),
+                7,
+                0.80,
+            )
+        } else {
+            let content_w = main_w.max(detail_w) + inner_pad;
+            let cw = content_w.min(w - 16).max((240.0 * scale) as i32);
+            let ch = (h - (12.0 * scale).round() as i32).max(40);
+            ((w - cw) / 2, (h - ch) / 2, cw, ch, (16.0 * scale) as i32, 0.74)
+        };
 
         // 卡片：深色半透明圆角 + 左侧按严重度着色的竖条
         let sev_color = severity_color(cap.severity);
-        draw_round_rect(s, card_x, card_y, card_w, card_h, (16.0 * scale) as i32, (6, 9, 14), 0.74);
+        draw_round_rect(s, card_x, card_y, card_w, card_h, radius, (6, 9, 14), bg_alpha);
         let accent_h = (card_h * 6 / 10).max(8);
         s.rect_raw(
-            card_x + (pad_x * 55 / 100).max(10),
+            card_x + (pad_x * 55 / 100).max(6),
             card_y + (card_h - accent_h) / 2,
             accent,
             accent_h,
@@ -2344,7 +2577,9 @@ impl Subtitle {
 
         // 两行整体在卡片内垂直居中
         let total_h = self.main_px + line_gap + self.detail_px;
-        let main_y = card_y + ((card_h - total_h) / 2).max(0) - (2.0 * scale).round() as i32;
+        let main_y = card_y
+            + ((card_h - total_h) / 2).max(0)
+            - if taskbar { 0 } else { (2.0 * scale).round() as i32 };
         let detail_y = main_y + self.main_px + line_gap;
 
         let mut drawn: Vec<(RECT, u8)> = Vec::new();

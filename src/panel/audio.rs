@@ -103,6 +103,15 @@ struct IAudioEndpointVolumeVtbl {
         unsafe extern "system" fn(*mut c_void, *mut f32, *mut f32, *mut f32) -> HResult,
 }
 
+const DEVICE_STATE_ACTIVE: u32 = 1;
+
+#[repr(C)]
+struct IMMDeviceCollectionVtbl {
+    base: IUnknownVtbl,
+    get_count: unsafe extern "system" fn(*mut c_void, *mut u32) -> HResult,
+    item: unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> HResult,
+}
+
 const IID_IAUDIO_METER_INFORMATION: GUID = GUID {
     data1: 0xC022_16F6,
     data2: 0x8C67,
@@ -145,20 +154,48 @@ impl AudioControl {
                 &mut enumerator,
             );
             if hr < 0 || enumerator.is_null() {
+                CoUninitialize();
                 return Err(format!("CoCreateInstance(MMDeviceEnumerator) 失败 0x{hr:08X}"));
             }
             let enum_vtbl = *(enumerator as *mut *mut IMMDeviceEnumeratorVtbl);
 
             let mut device: *mut c_void = null_mut();
-            let hr = ((*enum_vtbl).get_default_audio_endpoint)(
+            let hr_default = ((*enum_vtbl).get_default_audio_endpoint)(
                 enumerator,
                 E_RENDER,
                 E_CONSOLE,
                 &mut device,
             );
-            if hr < 0 || device.is_null() {
-                ((*enum_vtbl).base.release)(enumerator);
-                return Err(format!("GetDefaultAudioEndpoint 失败 0x{hr:08X}"));
+            if hr_default < 0 || device.is_null() {
+                // SYSTEM 身份 / 刚开机时可能拿不到"默认设备"，退回枚举第一个活动播放端点。
+                device = null_mut();
+                let mut coll: *mut c_void = null_mut();
+                let hr_enum = ((*enum_vtbl).enum_audio_endpoints)(
+                    enumerator,
+                    E_RENDER,
+                    DEVICE_STATE_ACTIVE,
+                    &mut coll,
+                );
+                let mut count = 0u32;
+                if hr_enum >= 0 && !coll.is_null() {
+                    let cv = *(coll as *mut *mut IMMDeviceCollectionVtbl);
+                    ((*cv).get_count)(coll, &mut count);
+                    for i in 0..count {
+                        let mut cand: *mut c_void = null_mut();
+                        if ((*cv).item)(coll, i, &mut cand) >= 0 && !cand.is_null() {
+                            device = cand;
+                            break;
+                        }
+                    }
+                    ((*cv).base.release)(coll);
+                }
+                if device.is_null() {
+                    ((*enum_vtbl).base.release)(enumerator);
+                    CoUninitialize();
+                    return Err(format!(
+                        "GetDefaultAudioEndpoint 失败 0x{hr_default:08X}，活动播放设备 {count} 个"
+                    ));
+                }
             }
             let dev_vtbl = *(device as *mut *mut IMMDeviceVtbl);
 
@@ -192,6 +229,7 @@ impl AudioControl {
                 if hr_qi < 0 || volume.is_null() {
                     ((*dev_vtbl).base.release)(device);
                     ((*enum_vtbl).base.release)(enumerator);
+                    CoUninitialize();
                     return Err(format!(
                         "IMMDevice 身份 0x{hr_identity:08X}，Activate 0x{hr_activate:08X}，QI 0x{hr_qi:08X}"
                     ));

@@ -214,6 +214,8 @@ struct App {
     cleanup_running: bool,
     last_second: String,
     last_poll: Instant,
+    /// 音量控制初始化失败后的下次重试时刻（音频端点可能晚于面板就绪）。
+    audio_retry_at: Instant,
     /// 上一帧的时刻；用来实测这一帧实际隔了多久（目标 50ms）。
     last_frame_at: Option<Instant>,
     /// 最近一帧的实际间隔（毫秒，平滑值）。
@@ -692,6 +694,32 @@ unsafe fn hide_popup(app: &mut App) {
     if app.pop_shown {
         ShowWindow(app.pop, SW_HIDE);
         app.pop_shown = false;
+    }
+}
+
+/// 音量控制初始化失败时每 3 秒重试一次：刚开机或音频设备热插拔时端点可能还没就绪。
+unsafe fn ensure_audio(app: &mut App) -> bool {
+    if app.audio.is_some() {
+        return false;
+    }
+    if app.audio_retry_at.elapsed() < Duration::from_secs(3) {
+        return false;
+    }
+    app.audio_retry_at = Instant::now();
+    match AudioControl::new() {
+        Ok(a) => {
+            let (v, m) = a.get();
+            app.volume = v;
+            app.muted = m;
+            let has_meter = a.has_meter();
+            app.audio = Some(a);
+            log_line(
+                app,
+                &format!("音量控制已就绪（重试成功，电平表: {has_meter}）"),
+            );
+            true
+        }
+        Err(_) => false,
     }
 }
 
@@ -2114,6 +2142,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                 app.frame_interval_peak_ms = 0.0;
             }
 
+            // 音频设备晚于面板就绪时（开机 / 热插拔）持续重试，成功后音量条与电平表恢复。
+            if app.audio.is_none() && ensure_audio(app) {
+                render_bars(app);
+                panel_dirty = true;
+            }
+
             // 音量 / 电池每 200ms 轮询一次
             if app.last_poll.elapsed() >= Duration::from_millis(200) {
                 app.last_poll = Instant::now();
@@ -2212,6 +2246,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             if sec != app.last_second {
                 app.last_second = sec;
                 panel_dirty = true;
+                // 任务栏图标会随打开/关闭程序移动：每秒重算一次空档，字幕自适应被挤到哪。
+                let work = app.work;
+                let px = app.panel_layer.x;
+                let pw = app.panel_layer.w;
+                app.subtitle.relayout(&work, px, pw);
                 // 窄条里的数值每秒刷新一次
                 let now_sec = chrono::Local::now().timestamp();
                 if now_sec != app.last_strip_second {
@@ -2363,22 +2402,21 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             0
         }
         WM_SETCURSOR => {
-            // 鼠标移到可点击区域时换成手型指针
+            // 只有移到真正可点的按钮 / 链接上才变成小手；其余位置（包括进程行空白）
+            // 一律明确设回普通箭头，避免小手"粘住"不还原。
             if hwnd == app.panel {
                 let mut pt = POINT { x: 0, y: 0 };
                 GetCursorPos(&mut pt);
                 let cx = pt.x - app.panel_layer.x;
                 let cy = pt.y - app.panel_layer.y;
-                let over = hit_test(app, cx, cy).is_some()
-                    || app
-                        .layout
-                        .proc_area
-                        .map(|(x, y, w, h)| cx >= x && cx < x + w && cy >= y && cy < y + h)
-                        .unwrap_or(false);
-                if over {
-                    SetCursor(LoadCursorW(null_mut(), IDC_HAND));
-                    return 1;
-                }
+                let over = hit_test(app, cx, cy)
+                    .is_some_and(|a| !matches!(a, Action::OpenProcManager { .. }));
+                let cur = LoadCursorW(
+                    null_mut(),
+                    if over { IDC_HAND } else { IDC_ARROW },
+                );
+                SetCursor(cur);
+                return 1;
             }
             0
         }
@@ -2759,6 +2797,7 @@ pub fn run(mut cfg: PanelConfig, opts: RunOptions<'_>) -> Result<()> {
             cleanup_running: false,
             last_second: String::new(),
             last_poll: Instant::now(),
+            audio_retry_at: Instant::now(),
             last_frame_at: None,
             frame_interval_ms: 50.0,
             frame_interval_peak_ms: 50.0,
